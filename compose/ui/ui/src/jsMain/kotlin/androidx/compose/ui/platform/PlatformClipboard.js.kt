@@ -92,7 +92,7 @@ class JsPlatformClipboard : Clipboard {
 
 private val jsPlatformClipboard: JsPlatformClipboard by lazy { JsPlatformClipboard() }
 
-internal actual fun createPlatformClipboard(): Clipboard = jsPlatformClipboard
+internal fun createPlatformClipboard(): Clipboard = jsPlatformClipboard
 
 actual class ClipEntry
 @ExperimentalComposeUiApi
