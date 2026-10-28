@@ -112,9 +112,6 @@ if(AndroidXComposePlugin.isMultiplatformEnabled(project)) {
             jsMain {
                 dependsOn(nonJvmMain)
                 kotlin.srcDir("src/webMain/kotlin")
-                dependencies {
-                    api(libs.kotlinXw3c)
-                }
             }
 
             wasmJsMain {
