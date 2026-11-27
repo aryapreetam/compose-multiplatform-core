@@ -37,13 +37,24 @@ fun ComposeViewport(
     )
 }
 
+private val activeContainerOwners = mutableMapOf<HTMLElement, DomComposeOwner>()
+
 @ExperimentalComposeUiApi
 fun ComposeViewport(
     viewportContainer: HTMLElement,
     configure: ComposeViewportConfiguration.() -> Unit = {},
     content: @Composable () -> Unit = { }
 ) {
-    val owner = DomComposeOwner(viewportContainer)
+    val existingOwner = activeContainerOwners[viewportContainer]
+    val restoredState = existingOwner?.saveState()
+    existingOwner?.dispose()
+    viewportContainer.innerHTML = ""
+
+    val owner = DomComposeOwner(
+        rootContainer = viewportContainer,
+        initialSavedState = restoredState
+    )
+    activeContainerOwners[viewportContainer] = owner
     owner.setContent(content)
 }
 

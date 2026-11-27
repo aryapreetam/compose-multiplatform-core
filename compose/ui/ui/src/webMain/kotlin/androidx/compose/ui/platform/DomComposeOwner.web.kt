@@ -24,6 +24,8 @@ import androidx.compose.runtime.Composition
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MonotonicFrameClock
 import androidx.compose.runtime.Recomposer
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.runtime.retain.ForgetfulRetainedValuesStore
 import androidx.compose.runtime.retain.RetainedValuesStore
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -132,8 +134,13 @@ import androidx.compose.ui.input.key.toComposeEvent
 internal class DomComposeOwner(
     val rootContainer: HTMLElement,
     override val density: Density = Density(1f),
-    val isPopup: Boolean = false
+    val isPopup: Boolean = false,
+    val initialSavedState: Map<String, List<Any?>>? = null
 ) : Owner {
+    val saveableStateRegistry: SaveableStateRegistry = SaveableStateRegistry(
+        restoredValues = initialSavedState,
+        canBeSaved = { true }
+    )
     var onPopupLayoutChange: ((width: Int, height: Int) -> Unit)? = null
     override val root: LayoutNode = LayoutNode().apply { measurePolicy = RootMeasurePolicy }
     private val _layoutNodes: MutableIntObjectMap<LayoutNode> = mutableIntObjectMapOf()
@@ -304,6 +311,12 @@ internal class DomComposeOwner(
     private var lastPointerUpTimestamp: Double = 0.0
     private val onCommitAffectingDraw: (LayoutNode) -> Unit = { requestLayoutPass() }
 
+    private var onResizeListener: ((org.w3c.dom.events.Event) -> Unit)? = null
+    private var onKeyListener: ((org.w3c.dom.events.Event) -> Unit)? = null
+    private var onPointerDownListener: ((org.w3c.dom.events.Event) -> Unit)? = null
+    private var onPointerMoveListener: ((org.w3c.dom.events.Event) -> Unit)? = null
+    private var onPointerUpListener: ((org.w3c.dom.events.Event) -> Unit)? = null
+
     init {
         snapshotObserver.startObserving()
         root.attach(this)
@@ -315,9 +328,9 @@ internal class DomComposeOwner(
             rootContainer.style.setProperty("-webkit-user-select", "none")
         }
 
-        window.addEventListener("resize", {
-            requestLayoutPass()
-        })
+        val onResize: (org.w3c.dom.events.Event) -> Unit = { requestLayoutPass() }
+        onResizeListener = onResize
+        window.addEventListener("resize", onResize)
 
         setupPointerEvents()
         setupKeyboardEvents()
@@ -343,6 +356,7 @@ internal class DomComposeOwner(
                 }
             }
         }
+        onKeyListener = onKey
         window.addEventListener("keydown", onKey)
         window.addEventListener("keyup", onKey)
     }
@@ -377,21 +391,29 @@ internal class DomComposeOwner(
             requestLayoutPass()
         }
 
-        rootContainer.addEventListener("pointerdown", { e ->
+        val pDown: (org.w3c.dom.events.Event) -> Unit = { e ->
             isPointerDown = true
             sendPointer(e as MouseEvent, PointerEventType.Press)
-        })
-        window.addEventListener("pointermove", { e ->
-            val me = e as? MouseEvent ?: return@addEventListener
-            sendPointer(me, PointerEventType.Move)
-        })
-        window.addEventListener("pointerup", { e ->
+        }
+        val pMove: (org.w3c.dom.events.Event) -> Unit = { e ->
+            val me = e as? MouseEvent
+            if (me != null) sendPointer(me, PointerEventType.Move)
+        }
+        val pUp: (org.w3c.dom.events.Event) -> Unit = { e ->
             if (isPointerDown) {
                 isPointerDown = false
                 lastPointerUpTimestamp = window.performance.now()
                 sendPointer(e as MouseEvent, PointerEventType.Release)
             }
-        })
+        }
+
+        onPointerDownListener = pDown
+        onPointerMoveListener = pMove
+        onPointerUpListener = pUp
+
+        rootContainer.addEventListener("pointerdown", pDown)
+        window.addEventListener("pointermove", pMove)
+        window.addEventListener("pointerup", pUp)
     }
 
     fun setContent(content: @Composable () -> Unit) {
@@ -409,6 +431,7 @@ internal class DomComposeOwner(
                         androidx.compose.ui.window.LocalDomRootContainer provides rootContainer,
                         LocalPlatformWindowInsets provides EmptyPlatformWindowInsets,
                         LocalSystemTheme provides SystemTheme.Light,
+                        LocalSaveableStateRegistry provides saveableStateRegistry,
                         content = content
                     )
                 }
@@ -416,6 +439,8 @@ internal class DomComposeOwner(
         }
         requestLayoutPass()
     }
+
+    fun saveState(): Map<String, List<Any?>> = saveableStateRegistry.performSave()
 
     fun requestLayoutPass() {
         if (isLayoutPassScheduled) return
@@ -603,6 +628,11 @@ internal class DomComposeOwner(
         val targetContainer = parentEl ?: rootContainer
         if (element.parentElement != targetContainer) {
             targetContainer.appendChild(element)
+        }
+
+        val testTag = config?.getOrNull(SemanticsProperties.TestTag) ?: mergedConfig?.getOrNull(SemanticsProperties.TestTag)
+        if (!testTag.isNullOrEmpty()) {
+            element.setAttribute("data-testid", testTag)
         }
 
         if (isCheckbox) {
@@ -1087,7 +1117,17 @@ internal class DomComposeOwner(
 
     fun dispose() {
         snapshotObserver.stopObserving()
+        composition.dispose()
+        recomposer.cancel()
         coroutineJob.cancel()
+        onResizeListener?.let { window.removeEventListener("resize", it) }
+        onKeyListener?.let {
+            window.removeEventListener("keydown", it)
+            window.removeEventListener("keyup", it)
+        }
+        onPointerDownListener?.let { rootContainer.removeEventListener("pointerdown", it) }
+        onPointerMoveListener?.let { window.removeEventListener("pointermove", it) }
+        onPointerUpListener?.let { window.removeEventListener("pointerup", it) }
         nodeDomMap.values.forEach { it.remove() }
         nodeDomMap.clear()
         _layoutNodes.clear()
