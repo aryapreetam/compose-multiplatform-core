@@ -29,6 +29,6 @@ interface TextEditorState : CharSequence {
 interface TextEditingScope {
     fun deleteSurroundingTextInCodePoints(lengthBeforeCursor: Int, lengthAfterCursor: Int)
     fun commitText(text: CharSequence, newCursorPosition: Int)
-    fun setSelection(start: Int, end: Int)
-    fun setComposition(start: Int, end: Int)
+    fun setComposingText(text: CharSequence, newCursorPosition: Int)
+    fun finishComposingText()
 }

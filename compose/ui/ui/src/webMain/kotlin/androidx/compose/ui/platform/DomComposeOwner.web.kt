@@ -24,6 +24,7 @@ import androidx.compose.runtime.Composition
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MonotonicFrameClock
 import androidx.compose.runtime.Recomposer
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.runtime.retain.ForgetfulRetainedValuesStore
@@ -51,6 +52,7 @@ import androidx.compose.ui.geometry.MutableRect
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Canvas
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.DomCanvas
 import androidx.compose.ui.graphics.GraphicsContext
 import androidx.compose.ui.graphics.Matrix
@@ -97,7 +99,6 @@ import androidx.compose.ui.semantics.SemanticsOwner
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.input.pointer.DomPointerBridge
-import org.w3c.dom.HTMLInputElement
 import androidx.compose.ui.spatial.RectManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.Font
@@ -196,7 +197,10 @@ internal class DomComposeOwner(
     override val autofill: Autofill? = null
     override val autofillManager: AutofillManager? = null
 
-    private val domTextInputService = DomTextInputService(rootContainer)
+    private val domTextInputService = DomTextInputService(rootContainer) {
+        Snapshot.sendApplyNotifications()
+        requestLayoutPass()
+    }
     @Suppress("DEPRECATION")
     override val textInputService: TextInputService = TextInputService(domTextInputService)
 
@@ -241,8 +245,8 @@ internal class DomComposeOwner(
         override val keyboardModifiers: PointerKeyboardModifiers get() = PointerKeyboardModifiers(0)
         override val containerSize: IntSize
             get() = IntSize(
-                if (rootContainer.clientWidth > 0) rootContainer.clientWidth else window.innerWidth,
-                if (rootContainer.clientHeight > 0) rootContainer.clientHeight else window.innerHeight
+                if (!isPopup && rootContainer.clientWidth > 0) rootContainer.clientWidth else window.innerWidth,
+                if (!isPopup && rootContainer.clientHeight > 0) rootContainer.clientHeight else window.innerHeight
             )
     }
 
@@ -282,11 +286,41 @@ internal class DomComposeOwner(
         override val minimumTouchTargetSize: DpSize get() = DpSize(48.dp, 48.dp)
     }
 
-    // Maps each LayoutNode to its persistent DOM container
+    // Maps each LayoutNode to its persistent DOM container and optional decoupled shadow sibling
     private val nodeDomMap = mutableMapOf<LayoutNode, HTMLElement>()
+    private class NodeDomState(
+        var initialized: Boolean = false,
+        var drawDirty: Boolean = true,
+        var layerInvalidated: Boolean = false,
+        var hasOwnLayer: Boolean = false,
+        var hasLayerTransform: Boolean = false,
+        var lastLocalX: Int = Int.MIN_VALUE,
+        var lastLocalY: Int = Int.MIN_VALUE,
+        var lastWidth: Int = -1,
+        var lastHeight: Int = -1,
+        var lastHidden: Boolean = false,
+        var lastModifier: Modifier? = null,
+        var lastSemanticsGen: Int = -1,
+        var isButton: Boolean = false,
+        var isCheckbox: Boolean = false,
+        var isRadioButton: Boolean = false,
+        var isSwitch: Boolean = false,
+        var lastXorCircles: List<androidx.compose.ui.graphics.XorDstOverCircle>? = null,
+    )
+
+    private val nodeStateMap = mutableMapOf<LayoutNode, NodeDomState>()
+    private val shadowDomMap = mutableMapOf<LayoutNode, HTMLElement>()
+    internal var windowOffset: IntOffset = IntOffset.Zero
+    private var semanticsGeneration: Int = 0
     private var currentDrawingElement: HTMLElement? = null
     private var currentDrawingNode: LayoutNode? = null
+    private var currentDrawingTargetContainer: HTMLElement? = null
+    private var currentDrawingLocalOffset: IntOffset = IntOffset.Zero
+    private var currentDrawingUsedDecoupledShadow: Boolean = false
     private var currentDrawingNodeHasShadow: Boolean = false
+    private var currentDrawingHasOuterClip: Boolean = false
+    private var currentDrawingHasLayerTransform: Boolean = false
+    private var currentDrawingAccumAlpha: Float = 1f
 
     private fun computeLayoutOffsetRelativeToParentOuter(node: LayoutNode): IntOffset {
         val parent = node.parent ?: return node.outerCoordinator.position
@@ -309,21 +343,33 @@ internal class DomComposeOwner(
     private val composition = Composition(DefaultUiApplier(root), recomposer)
     private var isLayoutPassScheduled = false
     private var lastPointerUpTimestamp: Double = 0.0
-    private val onCommitAffectingDraw: (LayoutNode) -> Unit = { requestLayoutPass() }
+    private val onCommitAffectingDraw: (LayoutNode) -> Unit = { node ->
+        nodeStateMap[node]?.drawDirty = true
+        requestLayoutPass()
+    }
 
     private var onResizeListener: ((org.w3c.dom.events.Event) -> Unit)? = null
     private var onKeyListener: ((org.w3c.dom.events.Event) -> Unit)? = null
     private var onPointerDownListener: ((org.w3c.dom.events.Event) -> Unit)? = null
     private var onPointerMoveListener: ((org.w3c.dom.events.Event) -> Unit)? = null
     private var onPointerUpListener: ((org.w3c.dom.events.Event) -> Unit)? = null
+    private var onWheelListener: ((org.w3c.dom.events.Event) -> Unit)? = null
+    private var darkModeMediaQuery: org.w3c.dom.MediaQueryList? = null
+    private var onDarkModeChangeListener: ((org.w3c.dom.events.Event) -> Unit)? = null
+    private val systemThemeState = mutableStateOf(detectSystemTheme())
 
     init {
+        ensureBaseDomStyles()
         snapshotObserver.startObserving()
+        root.layoutDirection = layoutDirection
+        root.modifier = Modifier
+            .then(focusOwner.modifier)
+            .then(dragAndDropManager.modifier)
         root.attach(this)
         _layoutNodes[root.semanticsId] = root
         if (!isPopup) {
             rootContainer.style.position = "relative"
-            rootContainer.style.setProperty("overflow", "hidden")
+            rootContainer.style.setProperty("overflow", "clip")
             rootContainer.style.setProperty("user-select", "none")
             rootContainer.style.setProperty("-webkit-user-select", "none")
         }
@@ -332,23 +378,57 @@ internal class DomComposeOwner(
         onResizeListener = onResize
         window.addEventListener("resize", onResize)
 
+        setupSystemThemeObserver()
         setupPointerEvents()
         setupKeyboardEvents()
+    }
+
+    private fun detectSystemTheme(): SystemTheme {
+        return try {
+            if (window.matchMedia("(prefers-color-scheme: dark)").matches) {
+                SystemTheme.Dark
+            } else {
+                SystemTheme.Light
+            }
+        } catch (_: Throwable) {
+            SystemTheme.Light
+        }
+    }
+
+    private fun setupSystemThemeObserver() {
+        try {
+            val mq = window.matchMedia("(prefers-color-scheme: dark)")
+            darkModeMediaQuery = mq
+            val listener: (org.w3c.dom.events.Event) -> Unit = {
+                systemThemeState.value = if (mq.matches) SystemTheme.Dark else SystemTheme.Light
+                Snapshot.sendApplyNotifications()
+                requestLayoutPass()
+            }
+            onDarkModeChangeListener = listener
+            mq.addEventListener("change", listener)
+        } catch (_: Throwable) {
+            // Headless or restricted environment without matchMedia
+        }
     }
 
     private fun setupKeyboardEvents() {
         val onKey: (org.w3c.dom.events.Event) -> Unit = { e ->
             val ke = e as? KeyboardEvent
-            if (ke != null) {
-                val activeTag = document.activeElement?.tagName?.lowercase()
-                if (activeTag != "input" && activeTag != "textarea") {
+            if (ke != null && !domTextInputService.isComposing) {
+                val activeEl = document.activeElement
+                val activeTag = activeEl?.tagName?.lowercase()
+                val isExternalTextInput = (activeTag == "input" || activeTag == "textarea") &&
+                    !domTextInputService.isImeElement(activeEl)
+                if (!isExternalTextInput) {
                     try {
+                        drainEndApplyChangesListeners()
                         val composeEvent = ke.toComposeEvent()
                         val consumed = focusOwner.dispatchKeyEvent(composeEvent)
                         if (consumed) {
                             ke.preventDefault()
                         }
                         Snapshot.sendApplyNotifications()
+                        drainEndApplyChangesListeners()
                         requestLayoutPass()
                     } catch (t: Throwable) {
                         // Prevent unattached virtual key nodes from interrupting the runtime
@@ -383,12 +463,20 @@ internal class DomComposeOwner(
                 uptime = window.performance.now().toLong(),
                 pointers = listOf(pointerData),
                 buttons = e.composeButtons,
+                keyboardModifiers = PointerKeyboardModifiers(
+                    isCtrlPressed = e.ctrlKey,
+                    isMetaPressed = e.metaKey,
+                    isAltPressed = e.altKey,
+                    isShiftPressed = e.shiftKey
+                ),
                 nativeEvent = e,
                 button = e.composeButton
             )
-            pointerInputEventProcessor.process(pointerInputEvent, IdentityPositionCalculator)
+            val result = pointerInputEventProcessor.process(pointerInputEvent, IdentityPositionCalculator)
             Snapshot.sendApplyNotifications()
-            requestLayoutPass()
+            if (eventType != PointerEventType.Move || result.anyMovementConsumed || isDown) {
+                requestLayoutPass()
+            }
         }
 
         val pDown: (org.w3c.dom.events.Event) -> Unit = { e ->
@@ -406,14 +494,66 @@ internal class DomComposeOwner(
                 sendPointer(e as MouseEvent, PointerEventType.Release)
             }
         }
+        val pWheel: (org.w3c.dom.events.Event) -> Unit = { e ->
+            val me = e as? MouseEvent
+            if (me != null) {
+                val rect = rootContainer.getBoundingClientRect()
+                val x = (me.clientX - rect.left).toFloat()
+                val y = (me.clientY - rect.top).toFloat()
+                val mode = readWheelDeltaMode(e)
+                val rawDx = readWheelDeltaX(e).toFloat()
+                val rawDy = readWheelDeltaY(e).toFloat()
+                val (dx, dy) = when (mode) {
+                    1 -> Pair(rawDx * 20f, rawDy * 20f)
+                    2 -> {
+                        val pageH = (if (rect.height > 0.0) rect.height else window.innerHeight.toDouble()).toFloat()
+                        val pageW = (if (rect.width > 0.0) rect.width else window.innerWidth.toDouble()).toFloat()
+                        Pair(rawDx * pageW, rawDy * pageH)
+                    }
+                    else -> Pair(rawDx, rawDy)
+                }
+                val pointerData = PointerInputEventData(
+                    id = PointerId(0),
+                    uptime = window.performance.now().toLong(),
+                    positionOnScreen = Offset(x, y),
+                    position = Offset(x, y),
+                    down = isPointerDown,
+                    pressure = 0f,
+                    type = PointerType.Mouse,
+                    scrollDelta = Offset(dx, dy)
+                )
+                val pointerInputEvent = PointerInputEvent(
+                    eventType = PointerEventType.Scroll,
+                    uptime = window.performance.now().toLong(),
+                    pointers = listOf(pointerData),
+                    buttons = me.composeButtons,
+                    keyboardModifiers = PointerKeyboardModifiers(
+                        isCtrlPressed = me.ctrlKey,
+                        isMetaPressed = me.metaKey,
+                        isAltPressed = me.altKey,
+                        isShiftPressed = me.shiftKey
+                    ),
+                    nativeEvent = e,
+                    button = null
+                )
+                val result = pointerInputEventProcessor.process(pointerInputEvent, IdentityPositionCalculator)
+                if (result.anyMovementConsumed) {
+                    e.preventDefault()
+                }
+                Snapshot.sendApplyNotifications()
+                requestLayoutPass()
+            }
+        }
 
         onPointerDownListener = pDown
         onPointerMoveListener = pMove
         onPointerUpListener = pUp
+        onWheelListener = pWheel
 
         rootContainer.addEventListener("pointerdown", pDown)
         window.addEventListener("pointermove", pMove)
         window.addEventListener("pointerup", pUp)
+        addNonPassiveWheelListener(rootContainer, pWheel)
     }
 
     fun setContent(content: @Composable () -> Unit) {
@@ -430,7 +570,7 @@ internal class DomComposeOwner(
                         androidx.compose.ui.window.LocalActiveClipEventsTarget provides { null },
                         androidx.compose.ui.window.LocalDomRootContainer provides rootContainer,
                         LocalPlatformWindowInsets provides EmptyPlatformWindowInsets,
-                        LocalSystemTheme provides SystemTheme.Light,
+                        LocalSystemTheme provides systemThemeState.value,
                         LocalSaveableStateRegistry provides saveableStateRegistry,
                         content = content
                     )
@@ -454,6 +594,7 @@ internal class DomComposeOwner(
     override fun measureAndLayout(sendPointerUpdate: Boolean) {
         val rootNode = root
         if (!rootNode.isAttached) return
+        drainEndApplyChangesListeners()
 
         val w = if (rootContainer.clientWidth > 0 && !isPopup) rootContainer.clientWidth else window.innerWidth
         val h = if (rootContainer.clientHeight > 0 && !isPopup) rootContainer.clientHeight else window.innerHeight
@@ -467,6 +608,7 @@ internal class DomComposeOwner(
             measureAndLayoutDelegate.updateRootConstraints(constraints)
         }
         measureAndLayoutDelegate.measureAndLayout()
+        measureAndLayoutDelegate.dispatchOnPositionedCallbacks()
         syncNodeTreeToDom(rootNode)
 
         if (isPopup) {
@@ -476,6 +618,7 @@ internal class DomComposeOwner(
 
     override fun measureAndLayout(layoutNode: LayoutNode, constraints: Constraints) {
         measureAndLayoutDelegate.measureAndLayout(layoutNode, constraints)
+        measureAndLayoutDelegate.dispatchOnPositionedCallbacks()
         syncNodeTreeToDom(layoutNode)
     }
 
@@ -483,136 +626,212 @@ internal class DomComposeOwner(
         measureAndLayoutDelegate.forceMeasureTheSubtree(layoutNode, affectsLookahead)
     }
 
-    private fun syncNodeTreeToDom(node: LayoutNode) {
-        if (!node.isAttached || !node.isPlaced) return
-
-        val config = node.semanticsConfiguration
-        val semanticsNode = if (node.nodes.has(Nodes.Semantics)) {
-            SemanticsNode(node, mergingEnabled = true)
-        } else null
-        val mergedConfig = semanticsNode?.config ?: config
-
-        val role = mergedConfig?.getOrNull(SemanticsProperties.Role) ?: config?.getOrNull(SemanticsProperties.Role)
-        val isButton = role == Role.Button
-        val isCheckbox = role == Role.Checkbox
-        val isRadioButton = role == Role.RadioButton
-        val isSwitch = role == Role.Switch
-        val isTab = role == Role.Tab
-        val hasSetProgress = mergedConfig?.contains(SemanticsActions.SetProgress) == true || config?.contains(SemanticsActions.SetProgress) == true
-        val isSlider = hasSetProgress
-        val isClickable = isCheckbox || isRadioButton || isSwitch || isTab || mergedConfig?.contains(SemanticsActions.OnClick) == true || config?.contains(SemanticsActions.OnClick) == true
-        val isInput = config?.contains(SemanticsProperties.EditableText) == true ||
-            config?.contains(SemanticsActions.SetText) == true
-
-        val element = nodeDomMap.getOrPut(node) {
-            val tagName = when {
-                isButton -> "button"
-                isInput -> "input"
-                else -> "div"
+    private fun syncNodeTreeToDom(node: LayoutNode, ancestorLayerInvalidated: Boolean = false): Boolean {
+        val state = nodeStateMap.getOrPut(node) { NodeDomState() }
+        if (!node.isAttached || !node.isPlaced) {
+            if (!state.lastHidden) {
+                nodeDomMap[node]?.style?.display = "none"
+                shadowDomMap[node]?.style?.display = "none"
+                state.lastHidden = true
             }
-            val el = document.createElement(tagName) as HTMLElement
-            el.setAttribute("data-luta-node", node.semanticsId.toString())
-            el.style.position = "absolute"
-            el.style.left = "0px"
-            el.style.top = "0px"
-            el.style.boxSizing = "border-box"
-            if (isInput) {
-                el.style.border = "none"
-                el.style.outline = "none"
-                el.style.background = "transparent"
-                el.style.padding = "0px"
-                el.style.font = "inherit"
-                el.style.color = "inherit"
-                el.style.zIndex = "1"
-                el.style.setProperty("pointer-events", "auto")
-                el.style.setProperty("user-select", "text")
-                el.style.setProperty("-webkit-user-select", "text")
-                DomPointerBridge.bindNodeInput(el as HTMLInputElement) { newText ->
-                    activeInputMethodRequest?.onEditCommand?.invoke(
-                        listOf(
-                            androidx.compose.ui.text.input.DeleteAllCommand(),
-                            androidx.compose.ui.text.input.CommitTextCommand(newText, 1)
-                        )
-                    )
-                    domTextInputService.onEditCommandCallback?.invoke(
-                        listOf(
-                            androidx.compose.ui.text.input.DeleteAllCommand(),
-                            androidx.compose.ui.text.input.CommitTextCommand(newText, 1)
-                        )
-                    )
-                    findSetTextAction(node)?.invoke(AnnotatedString(newText))
-                    Snapshot.sendApplyNotifications()
-                    requestLayoutPass()
-                }
-                (el as HTMLInputElement).onfocus = {
-                    val clickAction = node.semanticsConfiguration?.getOrNull(SemanticsActions.OnClick)?.action
-                        ?: mergedConfig?.getOrNull(SemanticsActions.OnClick)?.action
-                    clickAction?.invoke()
-
-                    val focusAction = node.semanticsConfiguration?.getOrNull(SemanticsActions.RequestFocus)?.action
-                        ?: mergedConfig?.getOrNull(SemanticsActions.RequestFocus)?.action
-                    focusAction?.invoke()
-                    requestLayoutPass()
-                }
-            } else if (isButton) {
-                el.setAttribute("type", "button")
-                el.style.border = "none"
-                el.style.outline = "none"
-                el.style.background = "transparent"
-                el.style.padding = "0px"
-                el.style.cursor = "pointer"
-                el.style.setProperty("overflow", "hidden")
-                el.style.setProperty("pointer-events", "auto")
-                DomPointerBridge.bindNodeClick(el) {
-                    if (window.performance.now() - lastPointerUpTimestamp < 250.0) {
-                        return@bindNodeClick
-                    }
-                    node.semanticsConfiguration?.getOrNull(SemanticsActions.OnClick)?.action?.invoke()
-                        ?: mergedConfig?.getOrNull(SemanticsActions.OnClick)?.action?.invoke()
-                    requestLayoutPass()
-                }
-            } else if (isSlider) {
-                el.setAttribute("role", "slider")
-                el.style.cursor = "pointer"
-                el.style.setProperty("pointer-events", "auto")
-                DomPointerBridge.bindContinuousDrag(el) { fraction ->
-                    val rangeInfo = mergedConfig?.getOrNull(SemanticsProperties.ProgressBarRangeInfo)
-                        ?: config?.getOrNull(SemanticsProperties.ProgressBarRangeInfo)
-                    val min = rangeInfo?.range?.start ?: 0f
-                    val max = rangeInfo?.range?.endInclusive ?: 1f
-                    val targetValue = min + fraction * (max - min)
-                    val action = node.semanticsConfiguration?.getOrNull(SemanticsActions.SetProgress)?.action
-                        ?: mergedConfig?.getOrNull(SemanticsActions.SetProgress)?.action
-                    action?.invoke(targetValue)
-                    Snapshot.sendApplyNotifications()
-                    requestLayoutPass()
-                }
-            } else if (isClickable) {
-                el.style.cursor = "pointer"
-                el.style.setProperty("pointer-events", "auto")
-                if (isCheckbox) {
-                    el.setAttribute("role", "checkbox")
-                } else if (isRadioButton) {
-                    el.setAttribute("role", "radio")
-                } else if (isSwitch) {
-                    el.setAttribute("role", "switch")
-                } else if (isTab) {
-                    el.setAttribute("role", "tab")
-                }
-                DomPointerBridge.bindNodeClick(el) {
-                    if (window.performance.now() - lastPointerUpTimestamp < 250.0) {
-                        return@bindNodeClick
-                    }
-                    node.semanticsConfiguration?.getOrNull(SemanticsActions.OnClick)?.action?.invoke()
-                        ?: mergedConfig?.getOrNull(SemanticsActions.OnClick)?.action?.invoke()
-                    (el.querySelector("input") as? HTMLInputElement)?.focus()
-                    requestLayoutPass()
-                }
-            } else {
-                el.style.setProperty("pointer-events", "none")
-            }
-            el
+            return false
         }
+
+        val modifierChanged = node.modifier !== state.lastModifier
+        val needsSemanticsSync = !state.initialized || modifierChanged || state.lastSemanticsGen != semanticsGeneration
+        if (modifierChanged) {
+            state.lastModifier = node.modifier
+            state.drawDirty = true
+        }
+
+        var element = nodeDomMap[node]
+        if (element == null || needsSemanticsSync) {
+            val config = node.semanticsConfiguration
+            val semanticsNode = if (node.nodes.has(Nodes.Semantics)) {
+                SemanticsNode(node, mergingEnabled = true)
+            } else null
+            val mergedConfig = semanticsNode?.config ?: config
+
+            val role = mergedConfig?.getOrNull(SemanticsProperties.Role) ?: config?.getOrNull(SemanticsProperties.Role)
+            val isButton = role == Role.Button
+            val isCheckbox = role == Role.Checkbox
+            val isRadioButton = role == Role.RadioButton
+            val isSwitch = role == Role.Switch
+            val isTab = role == Role.Tab
+            val hasSetProgress = mergedConfig?.contains(SemanticsActions.SetProgress) == true || config?.contains(SemanticsActions.SetProgress) == true
+            val isSlider = hasSetProgress
+            val isClickable = isCheckbox || isRadioButton || isSwitch || isTab || mergedConfig?.contains(SemanticsActions.OnClick) == true || config?.contains(SemanticsActions.OnClick) == true
+            val isInput = config?.contains(SemanticsProperties.EditableText) == true ||
+                config?.contains(SemanticsActions.SetText) == true
+            val isDisabled = mergedConfig?.contains(SemanticsProperties.Disabled) == true ||
+                config?.contains(SemanticsProperties.Disabled) == true
+
+            state.isButton = isButton
+            state.isCheckbox = isCheckbox
+            state.isRadioButton = isRadioButton
+            state.isSwitch = isSwitch
+            state.lastSemanticsGen = semanticsGeneration
+
+            if (element == null) {
+                val tagName = if (isButton) "button" else "div"
+                val el = document.createElement(tagName) as HTMLElement
+                el.setAttribute("data-luta-node", node.semanticsId.toString())
+                el.style.position = "absolute"
+                el.style.left = "0px"
+                el.style.top = "0px"
+                el.style.boxSizing = "border-box"
+                el.style.padding = "0px"
+                if (isInput) {
+                    el.setAttribute("role", "textbox")
+                    el.style.cursor = if (isDisabled) "default" else "text"
+                    el.style.setProperty("pointer-events", "auto")
+                } else if (isButton) {
+                    el.setAttribute("type", "button")
+                    el.style.border = "none"
+                    el.style.outline = "none"
+                    el.style.background = "transparent"
+                    el.style.padding = "0px"
+                    el.style.cursor = if (isDisabled) "default" else "pointer"
+                    el.style.setProperty("pointer-events", "auto")
+                    DomPointerBridge.bindNodeClick(el) {
+                        if (window.performance.now() - lastPointerUpTimestamp < 250.0) {
+                            return@bindNodeClick
+                        }
+                        val liveConfig = node.semanticsConfiguration
+                        val liveMerged = if (node.nodes.has(Nodes.Semantics)) {
+                            SemanticsNode(node, mergingEnabled = true).config
+                        } else liveConfig
+                        if (liveConfig?.contains(SemanticsProperties.Disabled) == true ||
+                            liveMerged?.contains(SemanticsProperties.Disabled) == true
+                        ) {
+                            return@bindNodeClick
+                        }
+                        liveConfig?.getOrNull(SemanticsActions.OnClick)?.action?.invoke()
+                            ?: liveMerged?.getOrNull(SemanticsActions.OnClick)?.action?.invoke()
+                        requestLayoutPass()
+                    }
+                } else if (isSlider) {
+                    el.setAttribute("role", "slider")
+                    el.style.cursor = if (isDisabled) "default" else "pointer"
+                    el.style.setProperty("pointer-events", "auto")
+                } else if (isClickable) {
+                    el.style.cursor = if (isDisabled) "default" else "pointer"
+                    el.style.setProperty("pointer-events", "auto")
+                    if (isCheckbox) {
+                        el.setAttribute("role", "checkbox")
+                    } else if (isRadioButton) {
+                        el.setAttribute("role", "radio")
+                    } else if (isSwitch) {
+                        el.setAttribute("role", "switch")
+                    } else if (isTab) {
+                        el.setAttribute("role", "tab")
+                    }
+                    DomPointerBridge.bindNodeClick(el) {
+                        if (window.performance.now() - lastPointerUpTimestamp < 250.0) {
+                            return@bindNodeClick
+                        }
+                        val liveConfig = node.semanticsConfiguration
+                        val liveMerged = if (node.nodes.has(Nodes.Semantics)) {
+                            SemanticsNode(node, mergingEnabled = true).config
+                        } else liveConfig
+                        if (liveConfig?.contains(SemanticsProperties.Disabled) == true ||
+                            liveMerged?.contains(SemanticsProperties.Disabled) == true
+                        ) {
+                            return@bindNodeClick
+                        }
+                        liveConfig?.getOrNull(SemanticsActions.OnClick)?.action?.invoke()
+                            ?: liveMerged?.getOrNull(SemanticsActions.OnClick)?.action?.invoke()
+                        requestLayoutPass()
+                    }
+                } else {
+                    el.style.setProperty("pointer-events", "none")
+                }
+                nodeDomMap[node] = el
+                element = el
+            }
+
+            val testTag = config?.getOrNull(SemanticsProperties.TestTag) ?: mergedConfig?.getOrNull(SemanticsProperties.TestTag)
+            if (!testTag.isNullOrEmpty()) {
+                element.setAttribute("data-testid", testTag)
+            }
+
+            if (isCheckbox) {
+                element.setAttribute("role", "checkbox")
+                val toggleState = mergedConfig?.getOrNull(SemanticsProperties.ToggleableState)
+                    ?: config?.getOrNull(SemanticsProperties.ToggleableState)
+                val isSelected = mergedConfig?.getOrNull(SemanticsProperties.Selected)
+                    ?: config?.getOrNull(SemanticsProperties.Selected)
+                val isChecked = if (toggleState != null) {
+                    toggleState == androidx.compose.ui.state.ToggleableState.On
+                } else {
+                    isSelected == true
+                }
+                element.setAttribute("aria-checked", isChecked.toString())
+                element.setAttribute("data-luta-checked", isChecked.toString())
+                element.style.border = "none"
+                element.style.outline = "none"
+                element.style.background = "transparent"
+            } else if (isRadioButton) {
+                element.setAttribute("role", "radio")
+                val selected = mergedConfig?.getOrNull(SemanticsProperties.Selected)
+                    ?: config?.getOrNull(SemanticsProperties.Selected) ?: false
+                element.setAttribute("aria-checked", selected.toString())
+                element.setAttribute("data-luta-checked", selected.toString())
+                element.style.border = "none"
+                element.style.outline = "none"
+                element.style.background = "transparent"
+            } else if (isSwitch) {
+                element.setAttribute("role", "switch")
+                val toggleState = mergedConfig?.getOrNull(SemanticsProperties.ToggleableState)
+                    ?: config?.getOrNull(SemanticsProperties.ToggleableState)
+                val isChecked = toggleState == androidx.compose.ui.state.ToggleableState.On
+                element.setAttribute("aria-checked", isChecked.toString())
+                element.setAttribute("data-luta-checked", isChecked.toString())
+                element.style.border = "none"
+                element.style.outline = "none"
+                element.style.background = "transparent"
+            } else if (isTab) {
+                element.setAttribute("role", "tab")
+                val selected = mergedConfig?.getOrNull(SemanticsProperties.Selected)
+                    ?: config?.getOrNull(SemanticsProperties.Selected) ?: false
+                element.setAttribute("aria-selected", selected.toString())
+            }
+
+            if (isSlider) {
+                element.setAttribute("role", "slider")
+                val rangeInfo = mergedConfig?.getOrNull(SemanticsProperties.ProgressBarRangeInfo)
+                    ?: config?.getOrNull(SemanticsProperties.ProgressBarRangeInfo)
+                if (rangeInfo != null && rangeInfo != androidx.compose.ui.semantics.ProgressBarRangeInfo.Indeterminate) {
+                    element.setAttribute("aria-valuemin", rangeInfo.range.start.toString())
+                    element.setAttribute("aria-valuemax", rangeInfo.range.endInclusive.toString())
+                    element.setAttribute("aria-valuenow", rangeInfo.current.toString())
+                }
+            } else if (mergedConfig?.contains(SemanticsProperties.ProgressBarRangeInfo) == true || config?.contains(SemanticsProperties.ProgressBarRangeInfo) == true) {
+                element.setAttribute("role", "progressbar")
+                val rangeInfo = mergedConfig?.getOrNull(SemanticsProperties.ProgressBarRangeInfo)
+                    ?: config?.getOrNull(SemanticsProperties.ProgressBarRangeInfo)
+                if (rangeInfo != null && rangeInfo != androidx.compose.ui.semantics.ProgressBarRangeInfo.Indeterminate) {
+                    element.setAttribute("aria-valuemin", rangeInfo.range.start.toString())
+                    element.setAttribute("aria-valuemax", rangeInfo.range.endInclusive.toString())
+                    element.setAttribute("aria-valuenow", rangeInfo.current.toString())
+                }
+            }
+
+            if (isDisabled) {
+                element.setAttribute("aria-disabled", "true")
+            } else {
+                element.removeAttribute("aria-disabled")
+            }
+            if (isInput) {
+                element.setAttribute("role", "textbox")
+                element.style.cursor = if (isDisabled) "default" else "text"
+                element.style.setProperty("pointer-events", "auto")
+            } else if (isButton || isSlider || isClickable) {
+                element.style.cursor = if (isDisabled) "default" else "pointer"
+            }
+        }
+
+        val hostEl = element!!
 
         // Hierarchical scene-graph mounting: mount to parent LayoutNode DOM element
         var p = node.parent
@@ -626,207 +845,213 @@ internal class DomComposeOwner(
             p = p.parent
         }
         val targetContainer = parentEl ?: rootContainer
-        if (element.parentElement != targetContainer) {
-            targetContainer.appendChild(element)
+        val reparented = hostEl.parentElement != targetContainer
+        if (reparented) {
+            targetContainer.appendChild(hostEl)
+        }
+        val becameVisible = state.lastHidden
+        if (becameVisible) {
+            hostEl.style.display = ""
+            shadowDomMap[node]?.style?.display = ""
+            state.lastHidden = false
         }
 
-        val testTag = config?.getOrNull(SemanticsProperties.TestTag) ?: mergedConfig?.getOrNull(SemanticsProperties.TestTag)
-        if (!testTag.isNullOrEmpty()) {
-            element.setAttribute("data-testid", testTag)
-        }
-
-        if (isCheckbox) {
-            element.setAttribute("role", "checkbox")
-            val toggleState = mergedConfig?.getOrNull(SemanticsProperties.ToggleableState)
-                ?: config?.getOrNull(SemanticsProperties.ToggleableState)
-            val isSelected = mergedConfig?.getOrNull(SemanticsProperties.Selected)
-                ?: config?.getOrNull(SemanticsProperties.Selected)
-            val isChecked = if (toggleState != null) {
-                toggleState == androidx.compose.ui.state.ToggleableState.On
-            } else {
-                isSelected == true
-            }
-            element.setAttribute("aria-checked", isChecked.toString())
-            element.setAttribute("data-luta-checked", isChecked.toString())
-            element.style.border = "none"
-            element.style.outline = "none"
-            element.style.background = "transparent"
-        } else if (isRadioButton) {
-            element.setAttribute("role", "radio")
-            val selected = mergedConfig?.getOrNull(SemanticsProperties.Selected)
-                ?: config?.getOrNull(SemanticsProperties.Selected) ?: false
-            element.setAttribute("aria-checked", selected.toString())
-            element.setAttribute("data-luta-checked", selected.toString())
-            element.style.border = "none"
-            element.style.outline = "none"
-            element.style.background = "transparent"
-        } else if (isSwitch) {
-            element.setAttribute("role", "switch")
-            val toggleState = mergedConfig?.getOrNull(SemanticsProperties.ToggleableState)
-                ?: config?.getOrNull(SemanticsProperties.ToggleableState)
-            val isChecked = toggleState == androidx.compose.ui.state.ToggleableState.On
-            element.setAttribute("aria-checked", isChecked.toString())
-            element.setAttribute("data-luta-checked", isChecked.toString())
-            element.style.border = "none"
-            element.style.outline = "none"
-            element.style.background = "transparent"
-        } else if (isTab) {
-            element.setAttribute("role", "tab")
-            val selected = mergedConfig?.getOrNull(SemanticsProperties.Selected)
-                ?: config?.getOrNull(SemanticsProperties.Selected) ?: false
-            element.setAttribute("aria-selected", selected.toString())
-        }
-
-        if (isSlider) {
-            element.setAttribute("role", "slider")
-            val rangeInfo = mergedConfig?.getOrNull(SemanticsProperties.ProgressBarRangeInfo)
-                ?: config?.getOrNull(SemanticsProperties.ProgressBarRangeInfo)
-            if (rangeInfo != null && rangeInfo != androidx.compose.ui.semantics.ProgressBarRangeInfo.Indeterminate) {
-                element.setAttribute("aria-valuemin", rangeInfo.range.start.toString())
-                element.setAttribute("aria-valuemax", rangeInfo.range.endInclusive.toString())
-                element.setAttribute("aria-valuenow", rangeInfo.current.toString())
-            }
-        } else if (mergedConfig?.contains(SemanticsProperties.ProgressBarRangeInfo) == true || config?.contains(SemanticsProperties.ProgressBarRangeInfo) == true) {
-            element.setAttribute("role", "progressbar")
-            val rangeInfo = mergedConfig?.getOrNull(SemanticsProperties.ProgressBarRangeInfo)
-                ?: config?.getOrNull(SemanticsProperties.ProgressBarRangeInfo)
-            if (rangeInfo != null && rangeInfo != androidx.compose.ui.semantics.ProgressBarRangeInfo.Indeterminate) {
-                element.setAttribute("aria-valuemin", rangeInfo.range.start.toString())
-                element.setAttribute("aria-valuemax", rangeInfo.range.endInclusive.toString())
-                element.setAttribute("aria-valuenow", rangeInfo.current.toString())
-            }
-        }
-
-        if (isInput && element is HTMLInputElement) {
-            val currentText = findEditableText(node)
-            if (currentText != null && element.value != currentText && document.activeElement != element) {
-                element.value = currentText
-            }
-        }
-
-        val pos = node.outerCoordinator.positionInRoot()
         val localOffset = if (targetContainer === rootContainer || p == null) {
+            val pos = node.outerCoordinator.positionInRoot()
             IntOffset(pos.x.toInt(), pos.y.toInt())
         } else {
             computeLayoutOffsetRelativeToParentOuter(node)
         }
 
-        element.style.transform = "translate3d(${localOffset.x}px, ${localOffset.y}px, 0px)"
-        element.style.width = "${node.width}px"
-        element.style.height = "${node.height}px"
+        val nodeW = node.width
+        val nodeH = node.height
+        val offsetChanged = localOffset.x != state.lastLocalX || localOffset.y != state.lastLocalY
+        val sizeChanged = nodeW != state.lastWidth || nodeH != state.lastHeight
 
-        val innerPos = node.innerCoordinator.positionInRoot() - pos
-        val padLeft = innerPos.x.coerceAtLeast(0f)
-        val padTop = innerPos.y.coerceAtLeast(0f)
-        if (isInput && element is HTMLInputElement) {
-            val hPad = if (padLeft > 0f) padLeft else 16f
-            val vPad = if (padTop > 0f) padTop else 8f
-            element.style.padding = "${vPad}px ${hPad}px ${vPad}px ${hPad}px"
-        } else {
-            element.style.padding = "0px"
+        val ownLayerInvalidated = state.layerInvalidated
+        val inheritedDrawDirty = ancestorLayerInvalidated && !state.hasOwnLayer
+        val needsDraw = !state.initialized || state.drawDirty || ownLayerInvalidated || inheritedDrawDirty ||
+            sizeChanged || becameVisible || reparented ||
+            (offsetChanged && (state.hasLayerTransform || shadowDomMap.containsKey(node)))
+
+        if (offsetChanged || needsDraw) {
+            hostEl.style.transform = "translate3d(${localOffset.x}px, ${localOffset.y}px, 0px)"
+            state.lastLocalX = localOffset.x
+            state.lastLocalY = localOffset.y
+        }
+        if (sizeChanged || !state.initialized) {
+            hostEl.style.width = "${nodeW}px"
+            hostEl.style.height = "${nodeH}px"
+            state.lastWidth = nodeW
+            state.lastHeight = nodeH
         }
 
-        // Clear previous frame SVG decorations so exited state layers (hover, focus) don't ghost
-        val existingSvg = element.querySelector(":scope > svg[data-luta-svg]")
-        if (existingSvg != null) {
-            existingSvg.innerHTML = ""
-        }
+        var redrewSelf = false
+        var xorCirclesForNode: List<androidx.compose.ui.graphics.XorDstOverCircle>? = null
 
-        // Execute drawing operations into the node's element
-        currentDrawingElement = element
-        currentDrawingNode = node
-        currentDrawingNodeHasShadow = false
-        element.style.boxShadow = ""
-        element.style.setProperty("clip-path", "")
-        element.style.backgroundColor = if (isButton) "transparent" else ""
-        element.querySelector(":scope > div[data-luta-shadow]")?.let { element.removeChild(it) }
+        if (needsDraw) {
+            redrewSelf = true
+            hostEl.style.setProperty("transform-origin", "")
 
-        try {
-            val domCanvas = DomCanvas(element)
-            val outerPos = node.outerCoordinator.position
-            domCanvas.translate(-outerPos.x.toFloat(), -outerPos.y.toFloat())
-            snapshotObserver.observeReads(node, onCommitAffectingDraw) {
-                node.draw(domCanvas, null)
+            // Clear previous frame decorations via a single direct-child pass
+            var textSpanToCheck: HTMLElement? = null
+            var childScan = hostEl.firstElementChild
+            while (childScan != null) {
+                val next = childScan.nextElementSibling
+                val tag = childScan.tagName.lowercase()
+                when {
+                    tag == "svg" && childScan.hasAttribute("data-luta-svg") -> {
+                        childScan.innerHTML = ""
+                    }
+                    tag == "span" && childScan.hasAttribute("data-luta-text") -> {
+                        (childScan as? HTMLElement)?.let {
+                            it.setAttribute("data-luta-text-stale", "true")
+                            textSpanToCheck = it
+                        }
+                    }
+                    childScan.hasAttribute("data-luta-gradient") ||
+                        childScan.hasAttribute("data-luta-img") ||
+                        childScan.hasAttribute("data-luta-shadow") -> {
+                        hostEl.removeChild(childScan)
+                    }
+                }
+                childScan = next
             }
-        } catch (t: Throwable) {
-            // Draw will catch up once layout pass finalizes
-        } finally {
-            currentDrawingNode = null
-            currentDrawingElement = null
+
+            // Execute drawing operations into the node's element
+            currentDrawingElement = hostEl
+            currentDrawingNode = node
+            currentDrawingTargetContainer = targetContainer
+            currentDrawingLocalOffset = localOffset
+            currentDrawingUsedDecoupledShadow = false
+            currentDrawingNodeHasShadow = false
+            currentDrawingHasOuterClip = false
+            currentDrawingHasLayerTransform = false
+            currentDrawingAccumAlpha = 1f
+            hostEl.style.boxShadow = ""
+            hostEl.style.border = if (state.isButton) "none" else ""
+            hostEl.style.borderRadius = ""
+            hostEl.style.setProperty("overflow", "visible")
+            hostEl.style.setProperty("clip-path", "")
+            hostEl.style.opacity = "1"
+            hostEl.style.background = ""
+            hostEl.style.backgroundColor = if (state.isButton) "transparent" else ""
+
+            try {
+                val domCanvas = DomCanvas(hostEl)
+                val outerPos = node.outerCoordinator.position
+                domCanvas.translate(-outerPos.x.toFloat(), -outerPos.y.toFloat())
+                snapshotObserver.observeReads(node, onCommitAffectingDraw) {
+                    node.draw(domCanvas, null)
+                }
+                if (domCanvas.xorDstOverCircles.isNotEmpty()) {
+                    xorCirclesForNode = domCanvas.xorDstOverCircles.toList()
+                }
+            } catch (t: Throwable) {
+                // Draw will catch up once layout pass finalizes
+            } finally {
+                if (!currentDrawingUsedDecoupledShadow) {
+                    shadowDomMap.remove(node)?.remove()
+                }
+                // Remove text span if this node did not paint text in this frame
+                textSpanToCheck?.let { span ->
+                    if (span.getAttribute("data-luta-text-stale") == "true" && span.parentElement === hostEl) {
+                        hostEl.removeChild(span)
+                    }
+                }
+                state.hasLayerTransform = currentDrawingHasLayerTransform
+                state.lastXorCircles = xorCirclesForNode
+                state.drawDirty = false
+                state.layerInvalidated = false
+                state.initialized = true
+                currentDrawingNode = null
+                currentDrawingElement = null
+                currentDrawingTargetContainer = null
+            }
+
+            if (state.isCheckbox || state.isSwitch || state.isRadioButton) {
+                hostEl.style.border = "none"
+                hostEl.style.outline = "none"
+                hostEl.style.background = "transparent"
+                hostEl.style.setProperty("overflow", "visible")
+            }
         }
 
-        if (isCheckbox || isSwitch || isRadioButton) {
-            element.style.border = "none"
-            element.style.outline = "none"
-            element.style.background = "transparent"
-            element.style.setProperty("overflow", "visible")
+        // Recurse children in Compose paint/zIndex order and keep DOM sibling order synchronized
+        val childInheritInvalidation = ownLayerInvalidated || inheritedDrawDirty
+        var prevNode: org.w3c.dom.Node? = null
+        var scan = hostEl.firstChild
+        while (scan != null) {
+            val isChildNode = (scan as? HTMLElement)?.let {
+                it.hasAttribute("data-luta-node") || it.hasAttribute("data-luta-shadow-for")
+            } == true
+            if (isChildNode) break
+            prevNode = scan
+            scan = scan.nextSibling
+        }
+        fun placeAfterCursor(target: HTMLElement) {
+            val expectedNext = if (prevNode == null) hostEl.firstChild else prevNode!!.nextSibling
+            if (target !== expectedNext) {
+                hostEl.insertBefore(target, expectedNext)
+            }
+            prevNode = target
         }
 
-        // Leaf input invariant: native input handles its own text/editing; do not instantiate duplicate children
-        if (isInput) {
-            return
+        var anyDescendantRedrew = false
+        val zChildren = node.zSortedChildren
+        for (i in 0 until zChildren.size) {
+            val child = zChildren[i]
+            if (syncNodeTreeToDom(child, childInheritInvalidation)) {
+                anyDescendantRedrew = true
+            }
+            if (child.isAttached && child.isPlaced) {
+                shadowDomMap[child]?.let { shadowEl ->
+                    if (shadowEl.parentElement == hostEl) placeAfterCursor(shadowEl)
+                }
+                nodeDomMap[child]?.let { childEl ->
+                    if (childEl.parentElement == hostEl) placeAfterCursor(childEl)
+                }
+            }
         }
 
-        // Recurse children
-        node.children.forEach { child ->
-            syncNodeTreeToDom(child)
+        val activeXorCircles = xorCirclesForNode ?: if (anyDescendantRedrew) state.lastXorCircles else null
+        if (activeXorCircles != null) {
+            val hostRootPos = node.outerCoordinator.positionInRoot()
+            applyXorDstOverRecolor(node, hostRootPos, activeXorCircles)
         }
+        return redrewSelf || anyDescendantRedrew
     }
 
-    private fun findEditableText(startNode: LayoutNode): String? {
-        var curr: LayoutNode? = startNode
-        while (curr != null) {
-            val config = if (curr.nodes.has(Nodes.Semantics)) {
-                SemanticsNode(curr, mergingEnabled = true).config
-            } else {
-                curr.semanticsConfiguration
-            }
-            val text = config?.getOrNull(SemanticsProperties.EditableText)?.text
-            if (text != null) return text
-            curr = curr.parent
-        }
-        fun searchChildren(n: LayoutNode): String? {
-            for (child in n.children) {
-                val config = if (child.nodes.has(Nodes.Semantics)) {
-                    SemanticsNode(child, mergingEnabled = true).config
-                } else {
-                    child.semanticsConfiguration
+    private fun applyXorDstOverRecolor(
+        rootNode: LayoutNode,
+        hostRootPos: Offset,
+        circles: List<androidx.compose.ui.graphics.XorDstOverCircle>
+    ) {
+        fun visit(curr: LayoutNode) {
+            if (!curr.isAttached || !curr.isPlaced) return
+            val el = nodeDomMap[curr]
+            if (el != null && curr !== rootNode) {
+                val span = el.querySelector(":scope > span[data-luta-text]") as? HTMLElement
+                if (span != null) {
+                    val p = curr.outerCoordinator.positionInRoot()
+                    val cx = p.x + curr.width / 2f - hostRootPos.x
+                    val cy = p.y + curr.height / 2f - hostRootPos.y
+                    for (c in circles) {
+                        val dx = cx - c.cx
+                        val dy = cy - c.cy
+                        if (dx * dx + dy * dy <= c.radius * c.radius) {
+                            span.style.color = c.colorCss
+                            break
+                        }
+                    }
                 }
-                val text = config?.getOrNull(SemanticsProperties.EditableText)?.text
-                if (text != null) return text
-                val found = searchChildren(child)
-                if (found != null) return found
             }
-            return null
-        }
-        return searchChildren(startNode)
-    }
-
-    private fun findSetTextAction(startNode: LayoutNode): ((AnnotatedString) -> Boolean)? {
-        var curr: LayoutNode? = startNode
-        while (curr != null) {
-            val config = if (curr.nodes.has(Nodes.Semantics)) {
-                SemanticsNode(curr, mergingEnabled = true).config
-            } else {
-                curr.semanticsConfiguration
+            val children = curr.zSortedChildren
+            for (i in 0 until children.size) {
+                visit(children[i])
             }
-            config?.getOrNull(SemanticsActions.SetText)?.action?.let { return it }
-            curr = curr.parent
         }
-        fun searchChildren(n: LayoutNode): ((AnnotatedString) -> Boolean)? {
-            for (child in n.children) {
-                val config = if (child.nodes.has(Nodes.Semantics)) {
-                    SemanticsNode(child, mergingEnabled = true).config
-                } else {
-                    child.semanticsConfiguration
-                }
-                config?.getOrNull(SemanticsActions.SetText)?.action?.let { return it }
-                val found = searchChildren(child)
-                if (found != null) return found
-            }
-            return null
-        }
-        return searchChildren(startNode)
+        visit(rootNode)
     }
 
     override fun onRequestMeasure(
@@ -835,6 +1060,7 @@ internal class DomComposeOwner(
         forceRequest: Boolean,
         scheduleMeasureAndLayout: Boolean
     ) {
+        nodeStateMap[layoutNode]?.drawDirty = true
         if (affectsLookahead) {
             if (measureAndLayoutDelegate.requestLookaheadRemeasure(layoutNode, forceRequest) &&
                 scheduleMeasureAndLayout
@@ -879,10 +1105,16 @@ internal class DomComposeOwner(
         rectManager.remove(node)
         val el = nodeDomMap.remove(node)
         el?.remove()
+        shadowDomMap.remove(node)?.remove()
+        nodeStateMap.remove(node)
     }
 
-    override fun calculatePositionInWindow(localPosition: Offset): Offset = localPosition
-    override fun calculateLocalPosition(positionInWindow: Offset): Offset = positionInWindow
+    override fun calculatePositionInWindow(localPosition: Offset): Offset =
+        Offset(localPosition.x + windowOffset.x, localPosition.y + windowOffset.y)
+
+    override fun calculateLocalPosition(positionInWindow: Offset): Offset =
+        Offset(positionInWindow.x - windowOffset.x, positionInWindow.y - windowOffset.y)
+
     override fun requestAutofill(node: LayoutNode) {}
 
     override fun createLayer(
@@ -892,22 +1124,49 @@ internal class DomComposeOwner(
     ): OwnedLayer {
         val transform = Matrix()
         val inverseTransform = Matrix()
+        var ownerNode: LayoutNode? = null
         var currentElevation: Float = explicitLayer?.shadowElevation ?: 0f
+        var currentAmbientShadowColor: Color = explicitLayer?.ambientShadowColor ?: Color.Black
+        var currentSpotShadowColor: Color = explicitLayer?.spotShadowColor ?: Color.Black
         var currentClip: Boolean = false
         var currentAlpha: Float = 1f
         var currentShape: Shape? = null
         var layerSize: IntSize = IntSize.Zero
         var layerPosition: IntOffset = IntOffset.Zero
+        var layerScaleX: Float = 1f
+        var layerScaleY: Float = 1f
+        var layerRotationZ: Float = 0f
+        var layerTranslationX: Float = 0f
+        var layerTranslationY: Float = 0f
+        var layerPivotX: Float = 0.5f
+        var layerPivotY: Float = 0.5f
+
+        fun markLayerDirty() {
+            ownerNode?.let { node ->
+                nodeStateMap[node]?.let {
+                    it.drawDirty = true
+                    it.layerInvalidated = true
+                }
+            }
+        }
 
         return object : OwnedLayer {
             override fun updateLayerProperties(scope: ReusableGraphicsLayerScope) {
+                layerScaleX = scope.scaleX
+                layerScaleY = scope.scaleY
+                layerRotationZ = scope.rotationZ
+                layerTranslationX = scope.translationX
+                layerTranslationY = scope.translationY
+                layerPivotX = scope.transformOrigin.pivotFractionX
+                layerPivotY = scope.transformOrigin.pivotFractionY
+
                 transform.reset()
-                val px = scope.transformOrigin.pivotFractionX * layerSize.width
-                val py = scope.transformOrigin.pivotFractionY * layerSize.height
-                transform.translate(scope.translationX, scope.translationY)
+                val px = layerPivotX * layerSize.width
+                val py = layerPivotY * layerSize.height
+                transform.translate(layerTranslationX, layerTranslationY)
                 transform.translate(px, py)
-                transform.scale(scope.scaleX, scope.scaleY)
-                transform.rotateZ(scope.rotationZ)
+                transform.scale(layerScaleX, layerScaleY)
+                transform.rotateZ(layerRotationZ)
                 transform.translate(-px, -py)
                 if (!transform.invertTo(inverseTransform)) {
                     inverseTransform.reset()
@@ -918,9 +1177,12 @@ internal class DomComposeOwner(
                 } else {
                     scope.shadowElevation
                 }
+                currentAmbientShadowColor = explicitLayer?.ambientShadowColor ?: scope.ambientShadowColor
+                currentSpotShadowColor = explicitLayer?.spotShadowColor ?: scope.spotShadowColor
                 currentClip = scope.clip
                 currentAlpha = scope.alpha
                 currentShape = scope.shape
+                markLayerDirty()
             }
 
             override fun isInLayer(position: Offset): Boolean = true
@@ -933,14 +1195,22 @@ internal class DomComposeOwner(
             }
 
             override fun resize(size: IntSize) {
-                layerSize = size
+                if (layerSize != size) {
+                    layerSize = size
+                    markLayerDirty()
+                }
             }
 
             override fun drawLayer(canvas: Canvas, parentLayer: GraphicsLayer?) {
                 val domCanvas = canvas as? DomCanvas
                 val host = domCanvas?.hostElement ?: currentDrawingElement
-                val hostW = currentDrawingNode?.width ?: 0
-                val hostH = currentDrawingNode?.height ?: 0
+                val drawingNode = currentDrawingNode
+                if (drawingNode != null) {
+                    ownerNode = drawingNode
+                    nodeStateMap[drawingNode]?.hasOwnLayer = true
+                }
+                val hostW = drawingNode?.width ?: 0
+                val hostH = drawingNode?.height ?: 0
                 val layerW = layerSize.width
                 val layerH = layerSize.height
 
@@ -962,39 +1232,75 @@ internal class DomComposeOwner(
                 }
 
                 if (host != null) {
+                    currentDrawingAccumAlpha *= currentAlpha
+                    host.style.opacity = currentDrawingAccumAlpha.toString()
+
+                    val hasLayerTransform = layerScaleX != 1f || layerScaleY != 1f ||
+                        layerRotationZ != 0f || layerTranslationX != 0f || layerTranslationY != 0f
+                    if (hasLayerTransform) {
+                        currentDrawingHasLayerTransform = true
+                        val base = currentDrawingLocalOffset
+                        host.style.setProperty("transform-origin", "${layerPivotX * 100f}% ${layerPivotY * 100f}%")
+                        val txCss = base.x.toFloat() + layerTranslationX
+                        val tyCss = base.y.toFloat() + layerTranslationY
+                        val sb = StringBuilder("translate3d(${txCss}px, ${tyCss}px, 0px)")
+                        if (layerRotationZ != 0f) sb.append(" rotate(${layerRotationZ}deg)")
+                        if (layerScaleX != 1f || layerScaleY != 1f) sb.append(" scale($layerScaleX, $layerScaleY)")
+                        host.style.transform = sb.toString()
+                    }
+
                     if (currentElevation > 0f) {
                         currentDrawingNodeHasShadow = true
                         val dp = if (density.density > 0f) currentElevation / density.density else currentElevation
-                        val y1 = (dp * 0.5f).toInt().coerceAtLeast(1)
-                        val blur1 = (dp * 1.5f).toInt().coerceAtLeast(2)
-                        val y2 = (dp * 0.8f).toInt().coerceAtLeast(1)
-                        val blur2 = (dp * 2.5f).toInt().coerceAtLeast(3)
-                        val shadowCss = "0px ${y1}px ${blur1}px rgba(0, 0, 0, 0.2), 0px ${y2}px ${blur2}px rgba(0, 0, 0, 0.14)"
+                        // Calibrated to Skia ShadowUtils (LegacyRenderNodeLayer.skiko.kt):
+                        // light at (0, -300dp, 600dp), ambientAlpha=0.039..0.06, spotAlpha=0.19
+                        val zRatio = dp / (600f - dp).coerceAtLeast(100f)
+                        val spotX = ((layerW / 2f) * zRatio).coerceIn(0f, dp * 0.35f)
+                        val spotY = (dp * 0.45f + (layerH / 2f) * zRatio * 0.25f).coerceIn(1f, dp * 0.75f)
+                        val spotBlur = (dp * 1.35f).coerceAtLeast(2f)
+                        val ambientBlur = (dp * 0.75f).coerceAtLeast(1.5f)
+                        fun shadowRgba(c: Color, factor: Float): String {
+                            val r = (c.red * 255f).toInt().coerceIn(0, 255)
+                            val g = (c.green * 255f).toInt().coerceIn(0, 255)
+                            val b = (c.blue * 255f).toInt().coerceIn(0, 255)
+                            val a = (c.alpha * factor).coerceIn(0f, 1f)
+                            return "rgba($r, $g, $b, $a)"
+                        }
+                        val spotCss = shadowRgba(currentSpotShadowColor, 0.19f)
+                        val ambientCss = shadowRgba(currentAmbientShadowColor, 0.06f)
+                        val shadowCss = "${spotX}px ${spotY}px ${spotBlur}px $spotCss, 0px 0px ${ambientBlur}px $ambientCss"
 
-                        if (isDecoupledLayer) {
-                            val existingShadow = host.querySelector(":scope > div[data-luta-shadow]") as? HTMLElement
-                            val shadowDiv = existingShadow ?: (document.createElement("div") as HTMLElement).also {
-                                it.setAttribute("data-luta-shadow", "true")
-                                it.style.position = "absolute"
-                                it.style.setProperty("pointer-events", "none")
-                                host.insertBefore(it, host.firstChild)
+                        val targetParent = currentDrawingTargetContainer
+                        if (drawingNode != null && targetParent != null) {
+                            // Always render elevation shadows on a sibling behind `host` so inner clip-path
+                            // or overflow:hidden layers on the same node never slice off outer shadows.
+                            currentDrawingUsedDecoupledShadow = true
+                            val shadowDiv = shadowDomMap.getOrPut(drawingNode) {
+                                (document.createElement("div") as HTMLElement).also {
+                                    it.setAttribute("data-luta-shadow-for", drawingNode.semanticsId.toString())
+                                    it.style.position = "absolute"
+                                    it.style.left = "0px"
+                                    it.style.top = "0px"
+                                    it.style.setProperty("pointer-events", "none")
+                                }
                             }
-                            shadowDiv.style.left = "${tx}px"
-                            shadowDiv.style.top = "${ty}px"
+                            if (shadowDiv.style.display == "none") shadowDiv.style.display = ""
+                            val sx = currentDrawingLocalOffset.x.toFloat() + tx + layerTranslationX
+                            val sy = currentDrawingLocalOffset.y.toFloat() + ty + layerTranslationY
+                            shadowDiv.style.transform = "translate3d(${sx}px, ${sy}px, 0px)"
                             shadowDiv.style.width = "${layerW}px"
                             shadowDiv.style.height = "${layerH}px"
                             shadowDiv.style.borderRadius = radiusCss
                             shadowDiv.style.boxShadow = shadowCss
+                            shadowDiv.style.opacity = currentDrawingAccumAlpha.toString()
+                            if (shadowDiv.parentElement != targetParent || shadowDiv.nextSibling !== host) {
+                                targetParent.insertBefore(shadowDiv, host)
+                            }
                             host.style.boxShadow = ""
                         } else {
                             host.style.boxShadow = shadowCss
                             host.style.borderRadius = radiusCss
-                            host.querySelector(":scope > div[data-luta-shadow]")?.let { host.removeChild(it) }
                         }
-                    }
-
-                    if (currentAlpha < 1f) {
-                        host.style.opacity = currentAlpha.toString()
                     }
                 }
 
@@ -1005,19 +1311,20 @@ internal class DomComposeOwner(
                     domCanvas?.pushLayerClipOutline(currentOutline, layerSize)
                     if (host != null) {
                         if (!isDecoupledLayer) {
+                            val preserveOuterRadius = currentDrawingHasOuterClip && currentOutline !is Outline.Rounded
+                            currentDrawingHasOuterClip = true
                             host.style.setProperty("overflow", "hidden")
-                            host.style.borderRadius = radiusCss
+                            if (!preserveOuterRadius) {
+                                host.style.borderRadius = radiusCss
+                            }
                             host.style.setProperty("clip-path", "")
-                        } else if (!currentDrawingNodeHasShadow) {
+                        } else if (!currentDrawingHasOuterClip) {
                             val top = ty
                             val left = tx
                             val right = hostW - (tx + layerW)
                             val bottom = hostH - (ty + layerH)
                             host.style.setProperty("overflow", "visible")
                             host.style.setProperty("clip-path", "inset(${top}px ${right}px ${bottom}px ${left}px round ${radiusCss})")
-                        } else {
-                            host.style.setProperty("overflow", "visible")
-                            host.style.setProperty("clip-path", "")
                         }
                     }
                 }
@@ -1028,6 +1335,7 @@ internal class DomComposeOwner(
 
             override fun updateDisplayList() {}
             override fun invalidate() {
+                markLayerDirty()
                 invalidateParentLayer()
                 requestLayoutPass()
             }
@@ -1057,21 +1365,34 @@ internal class DomComposeOwner(
         }
     }
 
-    override fun onSemanticsChange() {}
+    override fun onSemanticsChange() {
+        semanticsGeneration++
+    }
     override fun onLayoutChange(layoutNode: LayoutNode) {
         requestLayoutPass()
     }
-    override fun onLayoutNodeDeactivated(layoutNode: LayoutNode) {}
+    override fun onLayoutNodeDeactivated(layoutNode: LayoutNode) {
+        nodeStateMap[layoutNode]?.drawDirty = true
+    }
     override fun onInteropViewLayoutChange(view: InteropView) {}
 
     override fun registerOnEndApplyChangesListener(listener: () -> Unit) {
-        endApplyChangesListeners.add(listener)
+        if (listener !in endApplyChangesListeners) {
+            endApplyChangesListeners.add(listener)
+        }
+        requestLayoutPass()
+    }
+
+    private fun drainEndApplyChangesListeners() {
+        while (endApplyChangesListeners.isNotEmpty()) {
+            val listeners = endApplyChangesListeners.toList()
+            endApplyChangesListeners.clear()
+            listeners.forEach { it() }
+        }
     }
 
     override fun onEndApplyChanges() {
-        val listeners = endApplyChangesListeners.toList()
-        endApplyChangesListeners.clear()
-        listeners.forEach { it() }
+        drainEndApplyChangesListeners()
         requestLayoutPass()
     }
 
@@ -1093,10 +1414,14 @@ internal class DomComposeOwner(
             ) {
                 try {
                     activeInputMethodRequest = request
+                    domTextInputService.onExternalEditCommand = request.onEditCommand
+                    domTextInputService.focusIme()
                     awaitCancellation()
                 } finally {
                     if (activeInputMethodRequest === request) {
                         activeInputMethodRequest = null
+                        domTextInputService.onExternalEditCommand = null
+                        domTextInputService.blurIme()
                     }
                 }
             }
@@ -1112,10 +1437,14 @@ internal class DomComposeOwner(
         )
     }
 
-    override fun screenToLocal(positionOnScreen: Offset): Offset = positionOnScreen
-    override fun localToScreen(localPosition: Offset): Offset = localPosition
+    override fun screenToLocal(positionOnScreen: Offset): Offset =
+        Offset(positionOnScreen.x - windowOffset.x, positionOnScreen.y - windowOffset.y)
+
+    override fun localToScreen(localPosition: Offset): Offset =
+        Offset(localPosition.x + windowOffset.x, localPosition.y + windowOffset.y)
 
     fun dispose() {
+        domTextInputService.dispose()
         snapshotObserver.stopObserving()
         composition.dispose()
         recomposer.cancel()
@@ -1128,11 +1457,58 @@ internal class DomComposeOwner(
         onPointerDownListener?.let { rootContainer.removeEventListener("pointerdown", it) }
         onPointerMoveListener?.let { window.removeEventListener("pointermove", it) }
         onPointerUpListener?.let { window.removeEventListener("pointerup", it) }
+        onWheelListener?.let { rootContainer.removeEventListener("wheel", it) }
+        onDarkModeChangeListener?.let { darkModeMediaQuery?.removeEventListener("change", it) }
+        shadowDomMap.values.forEach { it.remove() }
+        shadowDomMap.clear()
         nodeDomMap.values.forEach { it.remove() }
         nodeDomMap.clear()
+        nodeStateMap.clear()
         _layoutNodes.clear()
     }
 }
+
+private var baseDomStylesInjected = false
+
+private fun ensureBaseDomStyles() {
+    if (baseDomStylesInjected) return
+    val head = document.head ?: return
+    baseDomStylesInjected = true
+    val style = document.createElement("style")
+    style.setAttribute("data-luta-base-reset", "true")
+    style.textContent = """
+        button[data-luta-node] {
+            appearance: none;
+            -webkit-appearance: none;
+            background: transparent;
+            border: none;
+            padding: 0;
+            margin: 0;
+            font: inherit;
+            color: inherit;
+            text-align: inherit;
+        }
+    """.trimIndent()
+    head.appendChild(style)
+}
+
+@Suppress("OPT_IN_USAGE")
+private fun addNonPassiveWheelListener(
+    target: HTMLElement,
+    handler: (org.w3c.dom.events.Event) -> Unit
+): Unit = js("target.addEventListener('wheel', handler, { passive: false })")
+
+@Suppress("OPT_IN_USAGE")
+private fun readWheelDeltaX(event: org.w3c.dom.events.Event): Double =
+    js("Number(event.deltaX) || 0")
+
+@Suppress("OPT_IN_USAGE")
+private fun readWheelDeltaY(event: org.w3c.dom.events.Event): Double =
+    js("Number(event.deltaY) || 0")
+
+@Suppress("OPT_IN_USAGE")
+private fun readWheelDeltaMode(event: org.w3c.dom.events.Event): Int =
+    js("Number(event.deltaMode) || 0")
 
 internal object DomFrameClock : MonotonicFrameClock {
     override suspend fun <R> withFrameNanos(onFrame: (frameTimeNanos: Long) -> R): R =

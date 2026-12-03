@@ -71,7 +71,13 @@ internal actual fun ActualParagraph(
     width: Float,
     density: Density,
     resourceLoader: Font.ResourceLoader,
-): Paragraph = DomParagraph(text, style, maxLines, Constraints(maxWidth = width.toInt()))
+): Paragraph = DomParagraph(
+    text = text,
+    style = style,
+    maxLines = maxLines,
+    constraints = Constraints(maxWidth = width.toInt()),
+    overflow = if (ellipsis) TextOverflow.Ellipsis else TextOverflow.Clip
+)
 
 internal actual fun ActualParagraph(
     text: String,
@@ -83,7 +89,7 @@ internal actual fun ActualParagraph(
     constraints: Constraints,
     density: Density,
     fontFamilyResolver: FontFamily.Resolver,
-): Paragraph = DomParagraph(text, style, maxLines, constraints)
+): Paragraph = DomParagraph(text, style, maxLines, constraints, overflow)
 
 internal actual fun ActualParagraph(
     paragraphIntrinsics: ParagraphIntrinsics,
@@ -92,7 +98,7 @@ internal actual fun ActualParagraph(
     constraints: Constraints,
 ): Paragraph {
     val domIntrinsics = paragraphIntrinsics as DomParagraphIntrinsics
-    return DomParagraph(domIntrinsics.text, domIntrinsics.style, maxLines, constraints)
+    return DomParagraph(domIntrinsics.text, domIntrinsics.style, maxLines, constraints, overflow)
 }
 
 internal actual fun ActualParagraphIntrinsics(

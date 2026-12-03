@@ -32,6 +32,7 @@ import androidx.compose.ui.LocalSystemTheme
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.SystemTheme
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.DefaultUiApplier
@@ -47,9 +48,13 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.round
 import kotlinx.browser.document
 import org.w3c.dom.HTMLElement
+import org.w3c.dom.Node
 
 import androidx.compose.runtime.Immutable
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEvent
+
+private var nextPopupZIndex = 10000
 
 @Immutable
 actual class PopupProperties actual constructor(
@@ -59,6 +64,7 @@ actual class PopupProperties actual constructor(
     actual val clippingEnabled: Boolean,
 ) {
     var hasScrim: Boolean = false
+    internal var scrimColor: Color? = null
 
     constructor(
         focusable: Boolean = false,
@@ -70,6 +76,18 @@ actual class PopupProperties actual constructor(
         this.hasScrim = hasScrim
     }
 
+    internal constructor(
+        focusable: Boolean = false,
+        dismissOnBackPress: Boolean = true,
+        dismissOnClickOutside: Boolean = true,
+        clippingEnabled: Boolean = true,
+        hasScrim: Boolean = false,
+        scrimColor: Color? = null,
+    ) : this(focusable, dismissOnBackPress, dismissOnClickOutside, clippingEnabled) {
+        this.hasScrim = hasScrim
+        this.scrimColor = scrimColor
+    }
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is PopupProperties) return false
@@ -77,7 +95,8 @@ actual class PopupProperties actual constructor(
             dismissOnBackPress == other.dismissOnBackPress &&
             dismissOnClickOutside == other.dismissOnClickOutside &&
             clippingEnabled == other.clippingEnabled &&
-            hasScrim == other.hasScrim
+            hasScrim == other.hasScrim &&
+            scrimColor == other.scrimColor
     }
 
     override fun hashCode(): Int = 0
@@ -156,40 +175,60 @@ actual fun Popup(
     val density = LocalDensity.current
     val layoutDirection = LocalLayoutDirection.current
     val windowInfo = LocalWindowInfo.current
+    val currentSystemTheme by rememberUpdatedState(LocalSystemTheme.current)
     val parentComposition = rememberCompositionContext()
 
-    val anchorBoundsState = remember { mutableStateOf(IntRect.Zero) }
+    val anchorBoundsState = remember { mutableStateOf<IntRect?>(null) }
     val onAnchorChanged = remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    fun updateAnchor(coordinates: androidx.compose.ui.layout.LayoutCoordinates) {
+        val parentCoords = coordinates.parentCoordinates ?: coordinates
+        val pos = parentCoords.positionInWindow().round()
+        val size = parentCoords.size
+        val next = IntRect(pos, size)
+        if (anchorBoundsState.value != next) {
+            anchorBoundsState.value = next
+            onAnchorChanged.value?.invoke()
+        }
+    }
 
     // In-tree anchor layout to accurately calculate parent anchor window coordinates
     Layout(
         content = {},
-        modifier = Modifier.onPlaced { coordinates ->
-            coordinates.parentCoordinates?.let { parentCoords ->
-                val pos = parentCoords.positionInWindow().round()
-                val size = parentCoords.size
-                anchorBoundsState.value = IntRect(pos, size)
-            }
-        }
+        modifier = Modifier
+            .onPlaced { coordinates -> updateAnchor(coordinates) }
+            .onGloballyPositioned { coordinates -> updateAnchor(coordinates) }
     ) { _, _ ->
         layout(0, 0) {}
     }
 
     DisposableEffect(properties, density, layoutDirection, parentComposition) {
-        // Absolute overlay container mounted at rootContainer level with z-index: 10000
+        val backdropZ = nextPopupZIndex
+        val overlayZ = nextPopupZIndex + 1
+        nextPopupZIndex += 2
+
+        val needsAnchorBeforeShow = popupPositionProvider !is DialogPositionProvider
+
+        // Absolute overlay container mounted at rootContainer level with monotonically increasing z-index
         val overlayDiv = (document.createElement("div") as HTMLElement).apply {
             setAttribute("data-luta-popup-overlay", "true")
             style.position = "absolute"
             style.left = "0px"
             style.top = "0px"
-            style.zIndex = "10000"
+            style.zIndex = overlayZ.toString()
             style.setProperty("pointer-events", "auto")
+            if (needsAnchorBeforeShow && anchorBoundsState.value == null) {
+                style.visibility = "hidden"
+            }
             addEventListener("pointerdown", { it.stopPropagation() })
         }
 
-        // Backdrop listener when dismissOnClickOutside = true or hasScrim = true to dispatch onDismissRequest
+        // Backdrop listener: only block underlying clicks when focusable or scrim is requested.
+        // Non-focusable overlays (e.g. hover tooltips) observe outside clicks passively without
+        // intercepting clicks on the underlying anchor button.
         var backdropDiv: HTMLElement? = null
-        if (properties.dismissOnClickOutside || properties.hasScrim) {
+        var passiveOutsideClickListener: ((org.w3c.dom.events.Event) -> Unit)? = null
+        if (properties.hasScrim || (properties.dismissOnClickOutside && properties.focusable)) {
             backdropDiv = (document.createElement("div") as HTMLElement).apply {
                 setAttribute("data-luta-popup-backdrop", "true")
                 style.position = "fixed"
@@ -197,8 +236,18 @@ actual fun Popup(
                 style.top = "0px"
                 style.width = "100vw"
                 style.height = "100vh"
-                style.zIndex = "9999"
-                style.background = if (properties.hasScrim) "rgba(0, 0, 0, 0.45)" else "transparent"
+                style.zIndex = backdropZ.toString()
+                val resolvedScrim = properties.scrimColor
+                style.background = when {
+                    !properties.hasScrim -> "transparent"
+                    resolvedScrim != null -> {
+                        val r = (resolvedScrim.red * 255f).toInt().coerceIn(0, 255)
+                        val g = (resolvedScrim.green * 255f).toInt().coerceIn(0, 255)
+                        val b = (resolvedScrim.blue * 255f).toInt().coerceIn(0, 255)
+                        if (resolvedScrim.alpha <= 0f) "transparent" else "rgba($r, $g, $b, ${resolvedScrim.alpha})"
+                    }
+                    else -> "rgba(0, 0, 0, 0.6)"
+                }
                 style.setProperty("pointer-events", "auto")
                 addEventListener("pointerdown", { e ->
                     e.stopPropagation()
@@ -208,6 +257,15 @@ actual fun Popup(
                 })
             }
             rootContainer.appendChild(backdropDiv)
+        } else if (properties.dismissOnClickOutside) {
+            val outsideListener: (org.w3c.dom.events.Event) -> Unit = { e ->
+                val targetNode = e.target as? Node
+                if (targetNode == null || !overlayDiv.contains(targetNode)) {
+                    currentOnDismiss?.invoke()
+                }
+            }
+            passiveOutsideClickListener = outsideListener
+            kotlinx.browser.window.addEventListener("pointerdown", outsideListener)
         }
 
         val keyListener: (org.w3c.dom.events.Event) -> Unit = { e ->
@@ -227,16 +285,24 @@ actual fun Popup(
         )
 
         fun updatePosition(width: Int, height: Int) {
+            val anchor = anchorBoundsState.value
+            if (needsAnchorBeforeShow && anchor == null) {
+                return
+            }
             val windowSize = windowInfo.containerSize
             val pos = popupPositionProvider.calculatePosition(
-                anchorBounds = anchorBoundsState.value,
+                anchorBounds = anchor ?: IntRect.Zero,
                 windowSize = windowSize,
                 layoutDirection = layoutDirection,
                 popupContentSize = IntSize(width, height)
             )
+            popupOwner.windowOffset = pos
             overlayDiv.style.transform = "translate3d(${pos.x}px, ${pos.y}px, 0px)"
             overlayDiv.style.width = "${width}px"
             overlayDiv.style.height = "${height}px"
+            if (overlayDiv.style.visibility == "hidden") {
+                overlayDiv.style.visibility = ""
+            }
         }
 
         popupOwner.onPopupLayoutChange = { w, h ->
@@ -263,7 +329,7 @@ actual fun Popup(
                         LocalActiveClipEventsTarget provides { null },
                         LocalDomRootContainer provides rootContainer,
                         androidx.compose.ui.platform.LocalPlatformWindowInsets provides androidx.compose.ui.platform.EmptyPlatformWindowInsets,
-                        LocalSystemTheme provides SystemTheme.Light,
+                        LocalSystemTheme provides currentSystemTheme,
                         content = {
                             currentContent()
                         }
@@ -276,6 +342,9 @@ actual fun Popup(
 
         onDispose {
             kotlinx.browser.window.removeEventListener("keydown", keyListener)
+            passiveOutsideClickListener?.let {
+                kotlinx.browser.window.removeEventListener("pointerdown", it)
+            }
             onAnchorChanged.value = null
             popupComposition.dispose()
             popupOwner.dispose()

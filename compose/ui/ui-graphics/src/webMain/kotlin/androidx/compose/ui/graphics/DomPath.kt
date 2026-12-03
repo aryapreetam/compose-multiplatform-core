@@ -19,8 +19,12 @@ package androidx.compose.ui.graphics
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 
 actual fun Path(): Path = DomPath()
 
@@ -29,6 +33,14 @@ sealed interface DomPathOp {
     data class LineTo(val x: Float, val y: Float) : DomPathOp
     data class QuadTo(val x1: Float, val y1: Float, val x2: Float, val y2: Float) : DomPathOp
     data class CubicTo(val x1: Float, val y1: Float, val x2: Float, val y2: Float, val x3: Float, val y3: Float) : DomPathOp
+    data class ArcTo(
+        val rx: Float,
+        val ry: Float,
+        val largeArc: Int,
+        val sweep: Int,
+        val x: Float,
+        val y: Float
+    ) : DomPathOp
     object Close : DomPathOp
 }
 
@@ -36,6 +48,8 @@ class DomPath : Path {
     override var fillType: PathFillType = PathFillType.NonZero
 
     val operations = mutableListOf<DomPathOp>()
+    internal val intersectClips = mutableListOf<DomPath>()
+    internal val differenceMasks = mutableListOf<DomPath>()
     private val svgCommands = StringBuilder()
     private var currentX = 0f
     private var currentY = 0f
@@ -122,17 +136,45 @@ class DomPath : Path {
     override fun arcTo(rect: Rect, startAngleDegrees: Float, sweepAngleDegrees: Float, forceMoveTo: Boolean) {
         val rx = rect.width / 2f
         val ry = rect.height / 2f
+        if (rx <= 0f || ry <= 0f || sweepAngleDegrees == 0f) return
         val cx = rect.left + rx
         val cy = rect.top + ry
-        if (forceMoveTo) {
-            moveTo(cx + rx, cy)
+
+        val startRad = startAngleDegrees * PI / 180.0
+        val x1 = cx + (rx * cos(startRad)).toFloat()
+        val y1 = cy + (ry * sin(startRad)).toFloat()
+
+        if (forceMoveTo || !hasPoints) {
+            moveTo(x1, y1)
         } else {
-            lineTo(cx + rx, cy)
+            lineTo(x1, y1)
         }
-        svgCommands.append("A $rx $ry 0 0 1 ${cx - rx} $cy ")
-        svgCommands.append("A $rx $ry 0 0 1 ${cx + rx} $cy ")
-        updateBounds(rect.left, rect.top)
-        updateBounds(rect.right, rect.bottom)
+
+        val sweepFlag = if (sweepAngleDegrees > 0f) 1 else 0
+        if (abs(sweepAngleDegrees) >= 360f) {
+            val midRad = (startAngleDegrees + if (sweepAngleDegrees > 0f) 180f else -180f) * PI / 180.0
+            val mx = cx + (rx * cos(midRad)).toFloat()
+            val my = cy + (ry * sin(midRad)).toFloat()
+            operations.add(DomPathOp.ArcTo(rx, ry, 0, sweepFlag, mx, my))
+            svgCommands.append("A $rx $ry 0 0 $sweepFlag $mx $my ")
+            operations.add(DomPathOp.ArcTo(rx, ry, 0, sweepFlag, x1, y1))
+            svgCommands.append("A $rx $ry 0 0 $sweepFlag $x1 $y1 ")
+            currentX = x1
+            currentY = y1
+            updateBounds(rect.left, rect.top)
+            updateBounds(rect.right, rect.bottom)
+        } else {
+            val endRad = (startAngleDegrees + sweepAngleDegrees) * PI / 180.0
+            val x2 = cx + (rx * cos(endRad)).toFloat()
+            val y2 = cy + (ry * sin(endRad)).toFloat()
+            val largeArc = if (abs(sweepAngleDegrees) > 180f) 1 else 0
+            operations.add(DomPathOp.ArcTo(rx, ry, largeArc, sweepFlag, x2, y2))
+            svgCommands.append("A $rx $ry 0 $largeArc $sweepFlag $x2 $y2 ")
+            currentX = x2
+            currentY = y2
+            updateBounds(x1, y1)
+            updateBounds(x2, y2)
+        }
     }
 
     @Deprecated("addRect with direction", level = DeprecationLevel.HIDDEN)
@@ -187,11 +229,25 @@ class DomPath : Path {
 
     override fun addPath(path: Path, offset: Offset) {
         if (path is DomPath) {
-            svgCommands.append(path.svgCommands)
-            hasPoints = hasPoints || path.hasPoints
-            if (path.hasPoints) {
-                updateBounds(path.minX + offset.x, path.minY + offset.y)
-                updateBounds(path.maxX + offset.x, path.maxY + offset.y)
+            val ox = offset.x
+            val oy = offset.y
+            for (op in path.operations) {
+                when (op) {
+                    is DomPathOp.MoveTo -> moveTo(op.x + ox, op.y + oy)
+                    is DomPathOp.LineTo -> lineTo(op.x + ox, op.y + oy)
+                    is DomPathOp.QuadTo -> quadraticTo(op.x1 + ox, op.y1 + oy, op.x2 + ox, op.y2 + oy)
+                    is DomPathOp.CubicTo -> cubicTo(op.x1 + ox, op.y1 + oy, op.x2 + ox, op.y2 + oy, op.x3 + ox, op.y3 + oy)
+                    is DomPathOp.ArcTo -> {
+                        val nx = op.x + ox
+                        val ny = op.y + oy
+                        operations.add(op.copy(x = nx, y = ny))
+                        svgCommands.append("A ${op.rx} ${op.ry} 0 ${op.largeArc} ${op.sweep} $nx $ny ")
+                        currentX = nx
+                        currentY = ny
+                        updateBounds(nx, ny)
+                    }
+                    is DomPathOp.Close -> close()
+                }
             }
         }
     }
@@ -203,6 +259,8 @@ class DomPath : Path {
 
     override fun reset() {
         operations.clear()
+        intersectClips.clear()
+        differenceMasks.clear()
         svgCommands.clear()
         currentX = 0f
         currentY = 0f
@@ -217,19 +275,93 @@ class DomPath : Path {
         reset()
     }
 
-    override fun translate(offset: Offset) {
-        // Offset bounds
-        if (hasPoints) {
-            minX += offset.x
-            minY += offset.y
-            maxX += offset.x
-            maxY += offset.y
+    private fun rebuildFromOps(newOps: List<DomPathOp>) {
+        reset()
+        for (op in newOps) {
+            when (op) {
+                is DomPathOp.MoveTo -> moveTo(op.x, op.y)
+                is DomPathOp.LineTo -> lineTo(op.x, op.y)
+                is DomPathOp.QuadTo -> quadraticTo(op.x1, op.y1, op.x2, op.y2)
+                is DomPathOp.CubicTo -> cubicTo(op.x1, op.y1, op.x2, op.y2, op.x3, op.y3)
+                is DomPathOp.ArcTo -> {
+                    operations.add(op)
+                    svgCommands.append("A ${op.rx} ${op.ry} 0 ${op.largeArc} ${op.sweep} ${op.x} ${op.y} ")
+                    currentX = op.x
+                    currentY = op.y
+                    updateBounds(op.x, op.y)
+                }
+                is DomPathOp.Close -> close()
+            }
         }
-        currentX += offset.x
-        currentY += offset.y
     }
 
-    override fun transform(matrix: Matrix) {}
+    private fun copyPath(): DomPath {
+        val copy = DomPath()
+        copy.fillType = this.fillType
+        copy.addPath(this)
+        for (c in intersectClips) copy.intersectClips.add(c.copyPath())
+        for (m in differenceMasks) copy.differenceMasks.add(m.copyPath())
+        return copy
+    }
+
+    override fun translate(offset: Offset) {
+        if (offset == Offset.Zero) return
+        val ox = offset.x
+        val oy = offset.y
+        val savedClips = intersectClips.map { it.copyPath().apply { translate(offset) } }
+        val savedMasks = differenceMasks.map { it.copyPath().apply { translate(offset) } }
+        val shifted = operations.map { op ->
+            when (op) {
+                is DomPathOp.MoveTo -> DomPathOp.MoveTo(op.x + ox, op.y + oy)
+                is DomPathOp.LineTo -> DomPathOp.LineTo(op.x + ox, op.y + oy)
+                is DomPathOp.QuadTo -> DomPathOp.QuadTo(op.x1 + ox, op.y1 + oy, op.x2 + ox, op.y2 + oy)
+                is DomPathOp.CubicTo -> DomPathOp.CubicTo(op.x1 + ox, op.y1 + oy, op.x2 + ox, op.y2 + oy, op.x3 + ox, op.y3 + oy)
+                is DomPathOp.ArcTo -> op.copy(x = op.x + ox, y = op.y + oy)
+                is DomPathOp.Close -> DomPathOp.Close
+            }
+        }
+        rebuildFromOps(shifted)
+        intersectClips.addAll(savedClips)
+        differenceMasks.addAll(savedMasks)
+    }
+
+    override fun transform(matrix: Matrix) {
+        val savedClips = intersectClips.map { it.copyPath().apply { transform(matrix) } }
+        val savedMasks = differenceMasks.map { it.copyPath().apply { transform(matrix) } }
+        val sx = kotlin.math.hypot(matrix.values[0], matrix.values[1])
+        val sy = kotlin.math.hypot(matrix.values[4], matrix.values[5])
+        val mapped = operations.map { op ->
+            when (op) {
+                is DomPathOp.MoveTo -> {
+                    val p = matrix.map(Offset(op.x, op.y))
+                    DomPathOp.MoveTo(p.x, p.y)
+                }
+                is DomPathOp.LineTo -> {
+                    val p = matrix.map(Offset(op.x, op.y))
+                    DomPathOp.LineTo(p.x, p.y)
+                }
+                is DomPathOp.QuadTo -> {
+                    val p1 = matrix.map(Offset(op.x1, op.y1))
+                    val p2 = matrix.map(Offset(op.x2, op.y2))
+                    DomPathOp.QuadTo(p1.x, p1.y, p2.x, p2.y)
+                }
+                is DomPathOp.CubicTo -> {
+                    val p1 = matrix.map(Offset(op.x1, op.y1))
+                    val p2 = matrix.map(Offset(op.x2, op.y2))
+                    val p3 = matrix.map(Offset(op.x3, op.y3))
+                    DomPathOp.CubicTo(p1.x, p1.y, p2.x, p2.y, p3.x, p3.y)
+                }
+                is DomPathOp.ArcTo -> {
+                    val p = matrix.map(Offset(op.x, op.y))
+                    op.copy(rx = op.rx * sx, ry = op.ry * sy, x = p.x, y = p.y)
+                }
+                is DomPathOp.Close -> DomPathOp.Close
+            }
+        }
+        rebuildFromOps(mapped)
+        intersectClips.addAll(savedClips)
+        differenceMasks.addAll(savedMasks)
+    }
 
     override fun getBounds(): Rect {
         return if (hasPoints) {
@@ -240,10 +372,58 @@ class DomPath : Path {
     }
 
     override fun op(path1: Path, path2: Path, operation: PathOperation): Boolean {
-        // Fallback: union path commands
+        val p1 = (path1 as? DomPath)?.copyPath()
+        val p2 = (path2 as? DomPath)?.copyPath()
         reset()
-        addPath(path1)
-        addPath(path2)
+        if (p1 == null && p2 == null) return false
+        when (operation) {
+            PathOperation.Intersect -> {
+                if (p1 == null || p2 == null) return false
+                addPath(p1)
+                intersectClips.addAll(p1.intersectClips)
+                differenceMasks.addAll(p1.differenceMasks)
+                intersectClips.add(p2)
+                intersectClips.addAll(p2.intersectClips)
+                differenceMasks.addAll(p2.differenceMasks)
+                val b1 = p1.getBounds()
+                val b2 = p2.getBounds()
+                val il = maxOf(b1.left, b2.left)
+                val it = maxOf(b1.top, b2.top)
+                val ir = minOf(b1.right, b2.right)
+                val ib = minOf(b1.bottom, b2.bottom)
+                if (ir >= il && ib >= it) {
+                    minX = il
+                    minY = it
+                    maxX = ir
+                    maxY = ib
+                    hasPoints = true
+                }
+            }
+            PathOperation.Difference -> {
+                if (p1 == null) return false
+                addPath(p1)
+                intersectClips.addAll(p1.intersectClips)
+                differenceMasks.addAll(p1.differenceMasks)
+                if (p2 != null) differenceMasks.add(p2)
+            }
+            PathOperation.ReverseDifference -> {
+                if (p2 == null) return false
+                addPath(p2)
+                intersectClips.addAll(p2.intersectClips)
+                differenceMasks.addAll(p2.differenceMasks)
+                if (p1 != null) differenceMasks.add(p1)
+            }
+            PathOperation.Xor -> {
+                if (p1 != null) addPath(p1)
+                if (p2 != null) addPath(p2)
+                fillType = PathFillType.EvenOdd
+            }
+            else -> {
+                // PathOperation.Union
+                if (p1 != null) addPath(p1)
+                if (p2 != null) addPath(p2)
+            }
+        }
         return true
     }
 }

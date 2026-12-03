@@ -25,25 +25,38 @@ actual class NativeCanvas(val element: HTMLElement? = null)
 actual val Canvas.nativeCanvas: NativeCanvas
     get() = (this as? DomCanvas)?.nativeCanvas ?: NativeCanvas()
 
-internal actual fun ActualCanvas(image: ImageBitmap): Canvas = DomCanvas()
+internal actual fun ActualCanvas(image: ImageBitmap): Canvas {
+    val domImage = image as? DomImageBitmap
+    return if (domImage != null) {
+        DomCanvas(svgBuffer = domImage.ensureSvgBuffer())
+    } else {
+        DomCanvas()
+    }
+}
 
 actual fun BlendMode.isSupported(): Boolean = true
 
 actual fun TileMode.isSupported(): Boolean = true
 
-actual class NativeColorFilter
+actual class NativeColorFilter(
+    val tintColor: Color = Color.Unspecified,
+    val tintBlendMode: BlendMode = BlendMode.SrcIn,
+    val colorMatrix: ColorMatrix? = null,
+    val lightingMultiply: Color = Color.Unspecified,
+    val lightingAdd: Color = Color.Unspecified,
+)
 
 internal actual fun actualTintColorFilter(color: Color, blendMode: BlendMode): NativeColorFilter =
-    NativeColorFilter()
+    NativeColorFilter(tintColor = color, tintBlendMode = blendMode)
 
 internal actual fun actualColorMatrixColorFilter(colorMatrix: ColorMatrix): NativeColorFilter =
-    NativeColorFilter()
+    NativeColorFilter(colorMatrix = colorMatrix)
 
 internal actual fun actualLightingColorFilter(multiply: Color, add: Color): NativeColorFilter =
-    NativeColorFilter()
+    NativeColorFilter(lightingMultiply = multiply, lightingAdd = add)
 
 internal actual fun actualColorMatrixFromFilter(filter: NativeColorFilter): ColorMatrix =
-    ColorMatrix()
+    filter.colorMatrix ?: ColorMatrix()
 
 internal actual fun actualCornerPathEffect(radius: Float): PathEffect = object : PathEffect {}
 
@@ -296,6 +309,27 @@ class DomPathMeasure : PathMeasure {
                     }
                     currX = op.x3
                     currY = op.y3
+                }
+                is DomPathOp.ArcTo -> {
+                    val dx = op.x - currX
+                    val dy = op.y - currY
+                    val segLen = kotlin.math.hypot(dx, dy)
+                    if (segLen > 0f) {
+                        segments.add(
+                            LinearSegment(
+                                x0 = currX,
+                                y0 = currY,
+                                x1 = op.x,
+                                y1 = op.y,
+                                length = segLen,
+                                startDistance = totalLength,
+                                endDistance = totalLength + segLen
+                            )
+                        )
+                        totalLength += segLen
+                    }
+                    currX = op.x
+                    currY = op.y
                 }
                 is DomPathOp.Close -> {
                     val dx = startX - currX

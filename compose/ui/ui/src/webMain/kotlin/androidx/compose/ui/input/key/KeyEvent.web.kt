@@ -102,15 +102,19 @@ private val codeMap = mapOf(
     "Digit0" to Key.Zero, "Digit1" to Key.One, "Digit2" to Key.Two, "Digit3" to Key.Three,
     "Digit4" to Key.Four, "Digit5" to Key.Five, "Digit6" to Key.Six, "Digit7" to Key.Seven,
     "Digit8" to Key.Eight, "Digit9" to Key.Nine,
-    "Enter" to Key.Enter, "Escape" to Key.Escape, "Backspace" to Key.Backspace, "Tab" to Key.Tab,
-    "Space" to Key.Spacebar,
+    "Enter" to Key.Enter, "NumpadEnter" to Key.NumPadEnter,
+    "Escape" to Key.Escape, "Backspace" to Key.Backspace, "Delete" to Key.Delete, "Tab" to Key.Tab,
+    "Space" to Key.Spacebar, " " to Key.Spacebar,
+    "Home" to Key.MoveHome, "End" to Key.MoveEnd,
+    "PageUp" to Key.PageUp, "PageDown" to Key.PageDown,
     "ArrowLeft" to Key.DirectionLeft, "ArrowUp" to Key.DirectionUp,
-    "ArrowRight" to Key.DirectionRight, "ArrowDown" to Key.DirectionDown
+    "ArrowRight" to Key.DirectionRight, "ArrowDown" to Key.DirectionDown,
+    "a" to Key.A, "A" to Key.A, "c" to Key.C, "C" to Key.C,
+    "v" to Key.V, "V" to Key.V, "x" to Key.X, "X" to Key.X, "z" to Key.Z, "Z" to Key.Z
 )
 
 private fun KeyboardEvent.toKey(): Key {
-    val keyResolved = if (code.isEmpty()) codeMap[key] else codeMap[code]
-    return keyResolved ?: Key.Unknown
+    return codeMap[code] ?: codeMap[key] ?: Key.Unknown
 }
 
 internal fun KeyboardEvent.toComposeEvent(): KeyEvent {

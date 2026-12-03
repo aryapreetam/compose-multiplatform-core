@@ -24,9 +24,27 @@ class DomPaint : Paint {
     private val native = NativePaint()
     override fun asFrameworkPaint(): NativePaint = native
 
-    override var alpha: Float = 1.0f
+    private var _color: Color = Color.Black
+
+    override var alpha: Float
+        get() = _color.alpha
+        set(value) {
+            val clamped = value.coerceIn(0f, 1f)
+            _color = if (_color == Color.Unspecified) {
+                Color(0f, 0f, 0f, clamped)
+            } else {
+                _color.copy(alpha = clamped)
+            }
+        }
+
     override var isAntiAlias: Boolean = true
-    override var color: Color = Color.Black
+
+    override var color: Color
+        get() = _color
+        set(value) {
+            _color = value
+        }
+
     override var blendMode: BlendMode = BlendMode.SrcOver
     override var style: PaintingStyle = PaintingStyle.Fill
     override var strokeWidth: Float = 0.0f

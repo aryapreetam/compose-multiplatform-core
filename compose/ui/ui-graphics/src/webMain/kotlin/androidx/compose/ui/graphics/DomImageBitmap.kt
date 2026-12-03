@@ -18,6 +18,9 @@ package androidx.compose.ui.graphics
 
 import androidx.compose.ui.graphics.colorspace.ColorSpace
 import androidx.compose.ui.graphics.colorspace.ColorSpaces
+import kotlinx.browser.document
+import org.jetbrains.skia.PurePngDecoder
+import org.w3c.dom.Element
 
 internal actual fun ActualImageBitmap(
     width: Int,
@@ -28,7 +31,16 @@ internal actual fun ActualImageBitmap(
 ): ImageBitmap = DomImageBitmap(width, height, config, hasAlpha, colorSpace)
 
 internal actual fun createImageBitmap(bytes: ByteArray): ImageBitmap {
-    return DomImageBitmap(1, 1, ImageBitmapConfig.Argb8888, true, ColorSpaces.Srgb)
+    val decoded = PurePngDecoder.decode(bytes)
+    return DomImageBitmap(
+        width = decoded.width,
+        height = decoded.height,
+        config = ImageBitmapConfig.Argb8888,
+        hasAlpha = true,
+        colorSpace = ColorSpaces.Srgb,
+        sourceUrl = decoded.dataUrl,
+        pixelsArgb = decoded.pixelsArgb
+    )
 }
 
 class DomImageBitmap(
@@ -37,8 +49,21 @@ class DomImageBitmap(
     override val config: ImageBitmapConfig = ImageBitmapConfig.Argb8888,
     override val hasAlpha: Boolean = true,
     override val colorSpace: ColorSpace = ColorSpaces.Srgb,
-    var sourceUrl: String? = null
+    var sourceUrl: String? = null,
+    var pixelsArgb: IntArray? = null,
 ) : ImageBitmap {
+    var svgBuffer: Element? = null
+        internal set
+
+    fun ensureSvgBuffer(): Element {
+        val existing = svgBuffer
+        if (existing != null) return existing
+        val g = document.createElementNS("http://www.w3.org/2000/svg", "g")
+        g.setAttribute("data-luta-bitmap-buf", "true")
+        svgBuffer = g
+        return g
+    }
+
     override fun readPixels(
         buffer: IntArray,
         startX: Int,
@@ -47,7 +72,26 @@ class DomImageBitmap(
         height: Int,
         bufferOffset: Int,
         stride: Int,
-    ) {}
+    ) {
+        val src = pixelsArgb ?: return
+        val imgW = this.width
+        val imgH = this.height
+        if (imgW <= 0 || imgH <= 0 || width <= 0 || height <= 0) return
+        val copyW = width.coerceAtMost(imgW - startX)
+        val copyH = height.coerceAtMost(imgH - startY)
+        if (copyW <= 0 || copyH <= 0) return
+        for (row in 0 until copyH) {
+            val srcRowOffset = (startY + row) * imgW + startX
+            val dstRowOffset = bufferOffset + row * stride
+            for (col in 0 until copyW) {
+                val dstIdx = dstRowOffset + col
+                val srcIdx = srcRowOffset + col
+                if (dstIdx in buffer.indices && srcIdx in src.indices) {
+                    buffer[dstIdx] = src[srcIdx]
+                }
+            }
+        }
+    }
 
     override fun prepareToDraw() {}
 }

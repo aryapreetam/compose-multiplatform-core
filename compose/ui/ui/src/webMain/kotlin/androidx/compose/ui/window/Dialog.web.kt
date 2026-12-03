@@ -97,7 +97,8 @@ actual fun Dialog(
             dismissOnClickOutside = properties.dismissOnClickOutside,
             dismissOnBackPress = properties.dismissOnBackPress,
             clippingEnabled = false,
-            hasScrim = true
+            hasScrim = true,
+            scrimColor = properties.scrimColor
         ),
         content = content
     )
