@@ -112,12 +112,21 @@ internal object DomTextMeasurer {
     private val singleLineWidthCache = mutableMapOf<String, Float>()
     private val wrappedMetricsCache = mutableMapOf<String, Pair<Float, Int>>()
 
-    fun cssFontFamily(fontFamily: FontFamily?): String = when (fontFamily) {
-        FontFamily.Monospace -> "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
-        FontFamily.Serif -> "Georgia, 'Times New Roman', serif"
-        FontFamily.Cursive -> "cursive"
-        else -> DEFAULT_FONT_FAMILY
+    fun clearCaches() {
+        singleLineWidthCache.clear()
+        wrappedMetricsCache.clear()
     }
+
+    fun cssFontFamily(
+        fontFamily: FontFamily?,
+        weight: FontWeight? = null,
+        style: FontStyle? = null,
+    ): String = androidx.compose.ui.text.font.DomFontRegistry.resolveCssFontFamily(
+        fontFamily = fontFamily,
+        weight = weight,
+        style = style,
+        fallbackStack = DEFAULT_FONT_FAMILY,
+    )
 
     fun cssFontWeight(weight: FontWeight?): String = (weight?.weight ?: 400).toString()
 
@@ -163,7 +172,7 @@ internal object DomTextMeasurer {
     }
 
     private fun applyFontStyles(el: HTMLElement, style: TextStyle, fontSizePx: Float, lineHeightPx: Float) {
-        el.style.fontFamily = cssFontFamily(style.fontFamily)
+        el.style.fontFamily = cssFontFamily(style.fontFamily, style.fontWeight, style.fontStyle)
         el.style.fontSize = "${fontSizePx}px"
         el.style.fontWeight = cssFontWeight(style.fontWeight)
         el.style.fontStyle = cssFontStyle(style.fontStyle)
@@ -175,7 +184,7 @@ internal object DomTextMeasurer {
         if (text.isEmpty()) return 0f
         val fontSizePx = resolvedFontSizePx(style)
         val lineHeightPx = resolvedLineHeightPx(style, fontSizePx)
-        val key = "${fontSizePx}|${cssFontWeight(style.fontWeight)}|${cssFontStyle(style.fontStyle)}|${cssFontFamily(style.fontFamily)}|${resolvedLetterSpacingCss(style)}|$text"
+        val key = "${fontSizePx}|${cssFontWeight(style.fontWeight)}|${cssFontStyle(style.fontStyle)}|${cssFontFamily(style.fontFamily, style.fontWeight, style.fontStyle)}|${resolvedLetterSpacingCss(style)}|$text"
         singleLineWidthCache[key]?.let { return it }
 
         val probe = ensureProbe()
@@ -210,7 +219,7 @@ internal object DomTextMeasurer {
             return Pair(lineHeightPx, 1)
         }
         val bucketW = ceil(maxWidth).toInt()
-        val key = "${fontSizePx}|${lineHeightPx}|${cssFontWeight(style.fontWeight)}|${cssFontStyle(style.fontStyle)}|${cssFontFamily(style.fontFamily)}|${resolvedLetterSpacingCss(style)}|$bucketW|$maxLines|$text"
+        val key = "${fontSizePx}|${lineHeightPx}|${cssFontWeight(style.fontWeight)}|${cssFontStyle(style.fontStyle)}|${cssFontFamily(style.fontFamily, style.fontWeight, style.fontStyle)}|${resolvedLetterSpacingCss(style)}|$bucketW|$maxLines|$text"
         wrappedMetricsCache[key]?.let { return it }
 
         val probe = ensureProbe()
@@ -434,7 +443,7 @@ class DomParagraph(
         }
         span.style.textAlign = cssAlign
 
-        span.style.fontFamily = DomTextMeasurer.cssFontFamily(style.fontFamily)
+        span.style.fontFamily = DomTextMeasurer.cssFontFamily(style.fontFamily, style.fontWeight, style.fontStyle)
         span.style.fontSize = "${fontSizePx}px"
         span.style.fontWeight = DomTextMeasurer.cssFontWeight(style.fontWeight)
         span.style.fontStyle = DomTextMeasurer.cssFontStyle(style.fontStyle)

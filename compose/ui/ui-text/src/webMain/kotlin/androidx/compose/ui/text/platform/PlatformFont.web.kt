@@ -18,6 +18,7 @@ package androidx.compose.ui.text.platform
 
 import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontLoadingStrategy
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
@@ -46,3 +47,90 @@ class SystemFont(
     override fun toString(): String =
         "SystemFont(identity='$identity', weight=$weight, style=$style, variationSettings=${variationSettings.settings})"
 }
+
+/**
+ * Defines a Font using a byte array with loaded font data, ABI-compatible with Skiko's
+ * `LoadedFont` and `org.jetbrains.compose.resources.Font(...)` / `preloadFont(...)`.
+ */
+class LoadedFont internal constructor(
+    override val identity: String,
+    internal val getData: () -> ByteArray,
+    override val weight: FontWeight,
+    override val style: FontStyle,
+    override val variationSettings: FontVariation.Settings = FontVariation.Settings(weight, style),
+) : PlatformFont() {
+
+    constructor(
+        identity: String,
+        getData: () -> ByteArray,
+        weight: FontWeight,
+        style: FontStyle,
+    ) : this(identity, getData, weight, style, FontVariation.Settings())
+
+    @ExperimentalTextApi
+    override val loadingStrategy: FontLoadingStrategy = FontLoadingStrategy.Blocking
+
+    val data: ByteArray get() = getData()
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is LoadedFont) return false
+        if (identity != other.identity) return false
+        if (weight != other.weight) return false
+        if (style != other.style) return false
+        return variationSettings.settings == other.variationSettings.settings
+    }
+
+    override fun hashCode(): Int {
+        var result = identity.hashCode()
+        result = 31 * result + weight.hashCode()
+        result = 31 * result + style.hashCode()
+        result = 31 * result + variationSettings.settings.hashCode()
+        return result
+    }
+
+    override fun toString(): String =
+        "LoadedFont(identity='$identity', weight=$weight, style=$style, variationSettings=${variationSettings.settings})"
+}
+
+fun Font(
+    identity: String,
+    getData: () -> ByteArray,
+    weight: FontWeight = FontWeight.Normal,
+    style: FontStyle = FontStyle.Normal,
+): Font = LoadedFont(identity, getData, weight, style, FontVariation.Settings())
+
+fun Font(
+    identity: String,
+    getData: () -> ByteArray,
+    weight: FontWeight = FontWeight.Normal,
+    style: FontStyle = FontStyle.Normal,
+    variationSettings: FontVariation.Settings = FontVariation.Settings(weight, style),
+): Font = LoadedFont(identity, getData, weight, style, variationSettings)
+
+fun Font(
+    identity: String,
+    data: ByteArray,
+    weight: FontWeight = FontWeight.Normal,
+    style: FontStyle = FontStyle.Normal,
+): Font = Font(
+    identity = identity,
+    getData = { data },
+    weight = weight,
+    style = style,
+    variationSettings = FontVariation.Settings(),
+)
+
+fun Font(
+    identity: String,
+    data: ByteArray,
+    weight: FontWeight = FontWeight.Normal,
+    style: FontStyle = FontStyle.Normal,
+    variationSettings: FontVariation.Settings = FontVariation.Settings(weight, style),
+): Font = Font(
+    identity = identity,
+    getData = { data },
+    weight = weight,
+    style = style,
+    variationSettings = variationSettings,
+)

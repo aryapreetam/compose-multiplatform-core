@@ -20,10 +20,10 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.ui.geometry.Offset
 import org.w3c.dom.HTMLElement
 
-actual class NativeCanvas(val element: HTMLElement? = null)
+actual typealias NativeCanvas = org.jetbrains.skia.Canvas
 
 actual val Canvas.nativeCanvas: NativeCanvas
-    get() = (this as? DomCanvas)?.nativeCanvas ?: NativeCanvas()
+    get() = (this as? DomCanvas)?.nativeCanvas ?: org.jetbrains.skia.Canvas(DomCanvas())
 
 internal actual fun ActualCanvas(image: ImageBitmap): Canvas {
     val domImage = image as? DomImageBitmap
@@ -58,13 +58,27 @@ internal actual fun actualLightingColorFilter(multiply: Color, add: Color): Nati
 internal actual fun actualColorMatrixFromFilter(filter: NativeColorFilter): ColorMatrix =
     filter.colorMatrix ?: ColorMatrix()
 
-internal actual fun actualCornerPathEffect(radius: Float): PathEffect = object : PathEffect {}
+internal class DomDashPathEffect(
+    val intervals: FloatArray,
+    val phase: Float,
+) : PathEffect
+
+internal class DomChainPathEffect(
+    val outer: PathEffect,
+    val inner: PathEffect,
+) : PathEffect
+
+internal class DomCornerPathEffect(
+    val radius: Float,
+) : PathEffect
+
+internal actual fun actualCornerPathEffect(radius: Float): PathEffect = DomCornerPathEffect(radius)
 
 internal actual fun actualDashPathEffect(intervals: FloatArray, phase: Float): PathEffect =
-    object : PathEffect {}
+    DomDashPathEffect(intervals.copyOf(), phase)
 
 internal actual fun actualChainPathEffect(outer: PathEffect, inner: PathEffect): PathEffect =
-    object : PathEffect {}
+    DomChainPathEffect(outer, inner)
 
 internal actual fun actualStampedPathEffect(
     shape: Path,
@@ -73,12 +87,31 @@ internal actual fun actualStampedPathEffect(
     style: StampedPathEffectStyle,
 ): PathEffect = object : PathEffect {}
 
+internal enum class DomShaderKind { LINEAR, RADIAL, SWEEP }
+
+internal data class DomGradientSpec(
+    val kind: DomShaderKind,
+    val x1: Float,
+    val y1: Float,
+    val x2: Float,
+    val y2: Float,
+    val radius: Float,
+    val colors: List<Color>,
+    val colorStops: List<Float>?,
+    val tileMode: TileMode,
+)
+
 actual class Shader {
     var cssGradient: String? = null
+    internal var gradientSpec: DomGradientSpec? = null
 
     constructor()
     constructor(cssGradient: String?) {
         this.cssGradient = cssGradient
+    }
+    internal constructor(cssGradient: String?, gradientSpec: DomGradientSpec?) {
+        this.cssGradient = cssGradient
+        this.gradientSpec = gradientSpec
     }
 }
 
@@ -116,7 +149,18 @@ internal actual fun ActualLinearGradientShader(
         "${color.toCssRgba()} ${pct}%"
     }.joinToString(", ")
 
-    return Shader("linear-gradient(${angle.toInt()}deg, $stops)")
+    val spec = DomGradientSpec(
+        kind = DomShaderKind.LINEAR,
+        x1 = from.x,
+        y1 = from.y,
+        x2 = to.x,
+        y2 = to.y,
+        radius = 0f,
+        colors = colors.toList(),
+        colorStops = colorStops?.toList(),
+        tileMode = tileMode,
+    )
+    return Shader("linear-gradient(${angle.toInt()}deg, $stops)", spec)
 }
 
 internal actual fun ActualRadialGradientShader(
@@ -136,7 +180,18 @@ internal actual fun ActualRadialGradientShader(
         "${color.toCssRgba()} ${pct}%"
     }.joinToString(", ")
 
-    return Shader("radial-gradient(circle at ${center.x}px ${center.y}px, $stops)")
+    val spec = DomGradientSpec(
+        kind = DomShaderKind.RADIAL,
+        x1 = center.x,
+        y1 = center.y,
+        x2 = center.x,
+        y2 = center.y,
+        radius = radius,
+        colors = colors.toList(),
+        colorStops = colorStops?.toList(),
+        tileMode = tileMode,
+    )
+    return Shader("radial-gradient(circle at ${center.x}px ${center.y}px, $stops)", spec)
 }
 
 internal actual fun ActualSweepGradientShader(
@@ -461,8 +516,91 @@ class DomPathIterator(
     override val conicEvaluation: PathIterator.ConicEvaluation = PathIterator.ConicEvaluation.AsQuadratics,
     override val tolerance: Float = 0.25f,
 ) : PathIterator {
-    override fun calculateSize(includeConvertedConics: Boolean): Int = 0
-    override fun hasNext(): Boolean = false
-    override fun next(outPoints: FloatArray, offset: Int): PathSegment.Type = PathSegment.Type.Done
-    override fun next(): PathSegment = DoneSegment
+    private val ops: List<DomPathOp> = (path as? DomPath)?.operations?.toList() ?: emptyList()
+    private var index: Int = 0
+    private var currX: Float = 0f
+    private var currY: Float = 0f
+    private var startX: Float = 0f
+    private var startY: Float = 0f
+
+    override fun calculateSize(includeConvertedConics: Boolean): Int = ops.size
+
+    override fun hasNext(): Boolean = index < ops.size
+
+    override fun next(outPoints: FloatArray, offset: Int): PathSegment.Type {
+        if (index >= ops.size) return PathSegment.Type.Done
+        val op = ops[index++]
+        return when (op) {
+            is DomPathOp.MoveTo -> {
+                outPoints[offset] = op.x
+                outPoints[offset + 1] = op.y
+                currX = op.x
+                currY = op.y
+                startX = op.x
+                startY = op.y
+                PathSegment.Type.Move
+            }
+            is DomPathOp.LineTo -> {
+                outPoints[offset] = currX
+                outPoints[offset + 1] = currY
+                outPoints[offset + 2] = op.x
+                outPoints[offset + 3] = op.y
+                currX = op.x
+                currY = op.y
+                PathSegment.Type.Line
+            }
+            is DomPathOp.QuadTo -> {
+                outPoints[offset] = currX
+                outPoints[offset + 1] = currY
+                outPoints[offset + 2] = op.x1
+                outPoints[offset + 3] = op.y1
+                outPoints[offset + 4] = op.x2
+                outPoints[offset + 5] = op.y2
+                currX = op.x2
+                currY = op.y2
+                PathSegment.Type.Quadratic
+            }
+            is DomPathOp.CubicTo -> {
+                outPoints[offset] = currX
+                outPoints[offset + 1] = currY
+                outPoints[offset + 2] = op.x1
+                outPoints[offset + 3] = op.y1
+                outPoints[offset + 4] = op.x2
+                outPoints[offset + 5] = op.y2
+                outPoints[offset + 6] = op.x3
+                outPoints[offset + 7] = op.y3
+                currX = op.x3
+                currY = op.y3
+                PathSegment.Type.Cubic
+            }
+            is DomPathOp.ArcTo -> {
+                outPoints[offset] = currX
+                outPoints[offset + 1] = currY
+                outPoints[offset + 2] = op.x
+                outPoints[offset + 3] = op.y
+                currX = op.x
+                currY = op.y
+                PathSegment.Type.Line
+            }
+            is DomPathOp.Close -> {
+                currX = startX
+                currY = startY
+                PathSegment.Type.Close
+            }
+        }
+    }
+
+    override fun next(): PathSegment {
+        if (index >= ops.size) return DoneSegment
+        val pts = FloatArray(8)
+        val type = next(pts, 0)
+        return when (type) {
+            PathSegment.Type.Move -> PathSegment(type, floatArrayOf(pts[0], pts[1]), 0f)
+            PathSegment.Type.Line -> PathSegment(type, floatArrayOf(pts[0], pts[1], pts[2], pts[3]), 0f)
+            PathSegment.Type.Quadratic -> PathSegment(type, floatArrayOf(pts[0], pts[1], pts[2], pts[3], pts[4], pts[5]), 0f)
+            PathSegment.Type.Cubic -> PathSegment(type, pts, 0f)
+            PathSegment.Type.Close -> CloseSegment
+            else -> DoneSegment
+        }
+    }
 }

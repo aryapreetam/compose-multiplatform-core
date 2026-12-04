@@ -243,6 +243,10 @@ if(AndroidXComposePlugin.isMultiplatformEnabled(project)) {
             jsMain {
                 dependsOn(nonJvmMain)
                 kotlin.srcDir("src/webMain/kotlin")
+                dependencies {
+                    def navigationEventVersion = project.findProperty('artifactRedirection.version.androidx.navigationevent')
+                    implementation("androidx.navigationevent:navigationevent:$navigationEventVersion")
+                }
             }
 
             wasmJsMain {
@@ -251,6 +255,8 @@ if(AndroidXComposePlugin.isMultiplatformEnabled(project)) {
                 dependencies {
                     implementation(libs.kotlinStdlib)
                     api(libs.kotlinXw3c)
+                    def navigationEventVersion = project.findProperty('artifactRedirection.version.androidx.navigationevent')
+                    implementation("androidx.navigationevent:navigationevent:$navigationEventVersion")
                 }
             }
 

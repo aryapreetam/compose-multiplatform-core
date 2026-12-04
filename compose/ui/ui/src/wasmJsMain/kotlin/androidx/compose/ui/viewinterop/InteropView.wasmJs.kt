@@ -63,14 +63,3 @@ fun <T : HTMLElement> WebElementView(
         onReset = onReset,
     )
 }
-
-@Composable
-internal fun <T : HTMLElement> InternalWebElementView(
-    factory: () -> T,
-    modifier: Modifier,
-    update: (T) -> Unit,
-    onRelease: (T) -> Unit,
-    onReset: ((T) -> Unit)?,
-) {
-    // In Luta DOM engine, all elements are real DOM elements
-}

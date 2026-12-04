@@ -1,5 +1,6 @@
 /*
  * Copyright 2025 The Android Open Source Project
+ * Copyright 2026 Project Luta
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,7 +17,24 @@
 
 package androidx.compose.ui.viewinterop
 
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.ComposeNode
 import androidx.compose.runtime.ComposeNodeLifecycleCallback
+import androidx.compose.runtime.ReusableComposeNode
+import androidx.compose.runtime.currentComposer
+import androidx.compose.runtime.currentCompositeKeyHashCode
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.UiComposable
+import androidx.compose.ui.layout.MeasurePolicy
+import androidx.compose.ui.materialize
+import androidx.compose.ui.node.ComposeUiNode.Companion.SetCompositeKeyHash
+import androidx.compose.ui.node.ComposeUiNode.Companion.SetModifier
+import androidx.compose.ui.node.ComposeUiNode.Companion.SetResolvedCompositionLocals
+import androidx.compose.ui.node.LayoutNode
+import androidx.compose.ui.platform.DefaultUiApplier
+import kotlinx.browser.document
+import org.w3c.dom.HTMLDivElement
+import org.w3c.dom.HTMLElement
 
 actual typealias InteropView = Any
 
@@ -25,4 +43,122 @@ internal actual open class InteropViewFactoryHolder : ComposeNodeLifecycleCallba
     actual override fun onDeactivate() {}
     actual override fun onRelease() {}
     actual override fun onReuse() {}
+}
+
+private val InteropNoOp: Any.() -> Unit = {}
+
+private val InteropMeasurePolicy = MeasurePolicy { _, constraints ->
+    layout(constraints.minWidth, constraints.minHeight) {}
+}
+
+/**
+ * Native DOM interop holder for Luta's real-DOM engine.
+ * Mounts the caller-created [HTMLElement] directly inside its Compose [LayoutNode]'s DOM host
+ * so coordinates, clipping, rounded corners, scroll containers, opacity, and z-order relative
+ * to dialogs/popups stay strictly invariant with the Compose scene graph.
+ */
+internal class DomWebInteropViewHolder<T : HTMLElement>(
+    factory: () -> T,
+) : InteropViewFactoryHolder() {
+    val interopElement: T = factory()
+
+    val wrapperElement: HTMLDivElement = (document.createElement("div") as HTMLDivElement).also { wrapper ->
+        wrapper.setAttribute("data-luta-interop", "true")
+        wrapper.style.position = "absolute"
+        wrapper.style.left = "0px"
+        wrapper.style.top = "0px"
+        wrapper.style.width = "100%"
+        wrapper.style.height = "100%"
+        wrapper.style.setProperty("overflow", "hidden")
+        wrapper.style.setProperty("pointer-events", "auto")
+        // Allow native pointer/wheel interaction inside the interop element without the root
+        // Compose owner stealing focus or preventing native scrolling.
+        wrapper.addEventListener("pointerdown", { e -> e.stopPropagation() })
+        wrapper.addEventListener("wheel", { e -> e.stopPropagation() })
+        interopElement.style.width = "100%"
+        interopElement.style.height = "100%"
+        interopElement.style.setProperty("pointer-events", "auto")
+        wrapper.appendChild(interopElement)
+    }
+
+    var updateBlock: (T) -> Unit = InteropNoOp
+    var releaseBlock: (T) -> Unit = InteropNoOp
+    var resetBlock: ((T) -> Unit)? = null
+    private var released: Boolean = false
+
+    fun applyUpdate(block: (T) -> Unit) {
+        updateBlock = block
+        if (!released) {
+            block(interopElement)
+        }
+    }
+
+    override fun getInteropView(): InteropView = interopElement
+
+    override fun onReuse() {
+        released = false
+        resetBlock?.invoke(interopElement)
+    }
+
+    override fun onDeactivate() {
+        wrapperElement.remove()
+    }
+
+    override fun onRelease() {
+        if (released) return
+        released = true
+        wrapperElement.remove()
+        releaseBlock(interopElement)
+    }
+}
+
+@Suppress("UNCHECKED_CAST")
+private fun <T : HTMLElement> LayoutNode.requireDomInteropHolder(): DomWebInteropViewHolder<T> =
+    checkNotNull(interopViewFactoryHolder as? DomWebInteropViewHolder<T>)
+
+@Composable
+@UiComposable
+internal fun <T : HTMLElement> InternalWebElementView(
+    factory: () -> T,
+    modifier: Modifier,
+    update: (T) -> Unit,
+    onRelease: (T) -> Unit,
+    onReset: ((T) -> Unit)?,
+) {
+    val compositeKeyHashCode = currentCompositeKeyHashCode
+    val materializedModifier = currentComposer.materialize(modifier)
+    val compositionLocalMap = currentComposer.currentCompositionLocalMap
+
+    val nodeFactory: () -> LayoutNode = {
+        val holder = DomWebInteropViewHolder(factory)
+        LayoutNode().apply {
+            interopViewFactoryHolder = holder
+            measurePolicy = InteropMeasurePolicy
+        }
+    }
+
+    if (onReset == null) {
+        ComposeNode<LayoutNode, DefaultUiApplier>(
+            factory = nodeFactory,
+            update = {
+                set(compositionLocalMap, SetResolvedCompositionLocals)
+                set(materializedModifier, SetModifier)
+                set(compositeKeyHashCode.hashCode(), SetCompositeKeyHash)
+                set(onRelease) { requireDomInteropHolder<T>().releaseBlock = it }
+                set(update) { requireDomInteropHolder<T>().applyUpdate(it) }
+            }
+        )
+    } else {
+        ReusableComposeNode<LayoutNode, DefaultUiApplier>(
+            factory = nodeFactory,
+            update = {
+                set(compositionLocalMap, SetResolvedCompositionLocals)
+                set(materializedModifier, SetModifier)
+                set(compositeKeyHashCode.hashCode(), SetCompositeKeyHash)
+                set(onReset) { requireDomInteropHolder<T>().resetBlock = it }
+                set(onRelease) { requireDomInteropHolder<T>().releaseBlock = it }
+                set(update) { requireDomInteropHolder<T>().applyUpdate(it) }
+            }
+        )
+    }
 }

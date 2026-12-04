@@ -552,30 +552,182 @@ internal object PurePngDecoder {
 
     private fun readJpegSize(bytes: ByteArray): Pair<Int, Int> {
         var i = 2
-        while (i + 9 < bytes.size) {
-            if ((bytes[i].toInt() and 0xFF) != 0xFF) break
-            val marker = bytes[i + 1].toInt() and 0xFF
-            if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) {
-                val h = ((bytes[i + 5].toInt() and 0xFF) shl 8) or (bytes[i + 6].toInt() and 0xFF)
-                val w = ((bytes[i + 7].toInt() and 0xFF) shl 8) or (bytes[i + 8].toInt() and 0xFF)
+        while (i + 1 < bytes.size) {
+            while (i < bytes.size && (bytes[i].toInt() and 0xFF) != 0xFF) i++
+            while (i < bytes.size && (bytes[i].toInt() and 0xFF) == 0xFF) i++
+            if (i >= bytes.size) break
+            val marker = bytes[i].toInt() and 0xFF
+            i++
+            // Standalone markers without length field (SOI, EOI, TEM, RST0..RST7)
+            if (marker == 0x00 || marker == 0x01 || marker == 0xD8 || marker == 0xD9 || marker in 0xD0..0xD7) {
+                if (marker == 0xD9) break
+                continue
+            }
+            if (i + 1 >= bytes.size) break
+            val segLen = ((bytes[i].toInt() and 0xFF) shl 8) or (bytes[i + 1].toInt() and 0xFF)
+            val isSof = marker in 0xC0..0xC3 || marker in 0xC5..0xC7 ||
+                marker in 0xC9..0xCB || marker in 0xCD..0xCF
+            if (isSof && i + 6 < bytes.size) {
+                val h = ((bytes[i + 3].toInt() and 0xFF) shl 8) or (bytes[i + 4].toInt() and 0xFF)
+                val w = ((bytes[i + 5].toInt() and 0xFF) shl 8) or (bytes[i + 6].toInt() and 0xFF)
                 return Pair(w.coerceAtLeast(1), h.coerceAtLeast(1))
             }
-            val segLen = ((bytes[i + 2].toInt() and 0xFF) shl 8) or (bytes[i + 3].toInt() and 0xFF)
             if (segLen < 2) break
-            i += 2 + segLen
+            i += segLen
         }
         return Pair(1, 1)
     }
 
     private fun readWebpSize(bytes: ByteArray): Pair<Int, Int> {
-        if (bytes.size >= 30 && bytes[12] == 'V'.code.toByte() && bytes[13] == 'P'.code.toByte() &&
-            bytes[14] == '8'.code.toByte() && bytes[15] == 'X'.code.toByte()
+        if (bytes.size < 16) return Pair(1, 1)
+        val c0 = bytes[12].toInt().toChar()
+        val c1 = bytes[13].toInt().toChar()
+        val c2 = bytes[14].toInt().toChar()
+        val c3 = bytes[15].toInt().toChar()
+        // Extended WebP (VP8X)
+        if (c0 == 'V' && c1 == 'P' && c2 == '8' && c3 == 'X' && bytes.size >= 30) {
+            val w = 1 + ((bytes[24].toInt() and 0xFF) or
+                ((bytes[25].toInt() and 0xFF) shl 8) or
+                ((bytes[26].toInt() and 0xFF) shl 16))
+            val h = 1 + ((bytes[27].toInt() and 0xFF) or
+                ((bytes[28].toInt() and 0xFF) shl 8) or
+                ((bytes[29].toInt() and 0xFF) shl 16))
+            return Pair(w.coerceAtLeast(1), h.coerceAtLeast(1))
+        }
+        // Lossy WebP (VP8 )
+        if (c0 == 'V' && c1 == 'P' && c2 == '8' && c3 == ' ' && bytes.size >= 30 &&
+            (bytes[23].toInt() and 0xFF) == 0x9D &&
+            (bytes[24].toInt() and 0xFF) == 0x01 &&
+            (bytes[25].toInt() and 0xFF) == 0x2A
         ) {
-            val w = 1 + ((bytes[24].toInt() and 0xFF) or ((bytes[25].toInt() and 0xFF) shl 8) or ((bytes[26].toInt() and 0xFF) shl 16))
-            val h = 1 + ((bytes[27].toInt() and 0xFF) or ((bytes[28].toInt() and 0xFF) shl 8) or ((bytes[29].toInt() and 0xFF) shl 16))
+            val w = ((bytes[26].toInt() and 0xFF) or ((bytes[27].toInt() and 0xFF) shl 8)) and 0x3FFF
+            val h = ((bytes[28].toInt() and 0xFF) or ((bytes[29].toInt() and 0xFF) shl 8)) and 0x3FFF
+            return Pair(w.coerceAtLeast(1), h.coerceAtLeast(1))
+        }
+        // Lossless WebP (VP8L)
+        if (c0 == 'V' && c1 == 'P' && c2 == '8' && c3 == 'L' && bytes.size >= 25 &&
+            (bytes[20].toInt() and 0xFF) == 0x2F
+        ) {
+            val bits = (bytes[21].toInt() and 0xFF) or
+                ((bytes[22].toInt() and 0xFF) shl 8) or
+                ((bytes[23].toInt() and 0xFF) shl 16) or
+                ((bytes[24].toInt() and 0xFF) shl 24)
+            val w = 1 + (bits and 0x3FFF)
+            val h = 1 + ((bits ushr 14) and 0x3FFF)
             return Pair(w.coerceAtLeast(1), h.coerceAtLeast(1))
         }
         return Pair(1, 1)
+    }
+
+    /**
+     * Pure-Kotlin uncompressed PNG encoder (valid RFC 2083 PNG using stored zlib blocks)
+     * so procedurally created ARGB pixel buffers render in native `<img>` without `<canvas>`.
+     */
+    fun encodeArgbToPngBytes(width: Int, height: Int, pixelsArgb: IntArray): ByteArray {
+        val w = width.coerceAtLeast(1)
+        val h = height.coerceAtLeast(1)
+        val rowLen = 1 + w * 4
+        val rawLen = rowLen * h
+        val raw = ByteArray(rawLen)
+        var pos = 0
+        for (y in 0 until h) {
+            raw[pos++] = 0 // Filter type None
+            val rowOff = y * w
+            for (x in 0 until w) {
+                val argb = if (rowOff + x in pixelsArgb.indices) pixelsArgb[rowOff + x] else 0
+                raw[pos++] = ((argb ushr 16) and 0xFF).toByte()
+                raw[pos++] = ((argb ushr 8) and 0xFF).toByte()
+                raw[pos++] = (argb and 0xFF).toByte()
+                raw[pos++] = ((argb ushr 24) and 0xFF).toByte()
+            }
+        }
+
+        // Build stored zlib stream: 2-byte header + N * (5-byte block header + <=65535 bytes) + 4-byte Adler32
+        val maxBlock = 65535
+        val blockCount = ((rawLen + maxBlock - 1) / maxBlock).coerceAtLeast(1)
+        val zlib = ByteArray(2 + rawLen + blockCount * 5 + 4)
+        var z = 0
+        zlib[z++] = 0x78.toByte()
+        zlib[z++] = 0x01.toByte()
+        var srcOff = 0
+        var s1 = 1
+        var s2 = 0
+        for (b in 0 until blockCount) {
+            val len = (rawLen - srcOff).coerceAtMost(maxBlock)
+            val isLast = if (b == blockCount - 1) 1 else 0
+            zlib[z++] = isLast.toByte()
+            zlib[z++] = (len and 0xFF).toByte()
+            zlib[z++] = ((len ushr 8) and 0xFF).toByte()
+            val nlen = len.inv() and 0xFFFF
+            zlib[z++] = (nlen and 0xFF).toByte()
+            zlib[z++] = ((nlen ushr 8) and 0xFF).toByte()
+            for (k in 0 until len) {
+                val v = raw[srcOff + k]
+                zlib[z++] = v
+                s1 = (s1 + (v.toInt() and 0xFF)) % 65521
+                s2 = (s2 + s1) % 65521
+            }
+            srcOff += len
+        }
+        val adler = (s2 shl 16) or s1
+        writeIntBE(zlib, z, adler)
+
+        val ihdr = ByteArray(13)
+        writeIntBE(ihdr, 0, w)
+        writeIntBE(ihdr, 4, h)
+        ihdr[8] = 8 // bit depth
+        ihdr[9] = 6 // RGBA
+        ihdr[10] = 0
+        ihdr[11] = 0
+        ihdr[12] = 0
+
+        val totalSize = 8 + (12 + ihdr.size) + (12 + zlib.size) + 12
+        val out = ByteArray(totalSize)
+        var o = 0
+        val sig = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        sig.copyInto(out, o); o += 8
+        o = writePngChunk(out, o, "IHDR", ihdr)
+        o = writePngChunk(out, o, "IDAT", zlib)
+        writePngChunk(out, o, "IEND", ByteArray(0))
+        return out
+    }
+
+    fun encodeArgbToPngDataUrl(width: Int, height: Int, pixelsArgb: IntArray): String =
+        "data:image/png;base64," + encodeBase64(encodeArgbToPngBytes(width, height, pixelsArgb))
+
+    private fun writeIntBE(buf: ByteArray, off: Int, value: Int) {
+        buf[off] = ((value ushr 24) and 0xFF).toByte()
+        buf[off + 1] = ((value ushr 16) and 0xFF).toByte()
+        buf[off + 2] = ((value ushr 8) and 0xFF).toByte()
+        buf[off + 3] = (value and 0xFF).toByte()
+    }
+
+    private fun writePngChunk(out: ByteArray, offset: Int, type: String, data: ByteArray): Int {
+        var o = offset
+        writeIntBE(out, o, data.size); o += 4
+        val typeStart = o
+        out[o++] = type[0].code.toByte()
+        out[o++] = type[1].code.toByte()
+        out[o++] = type[2].code.toByte()
+        out[o++] = type[3].code.toByte()
+        if (data.isNotEmpty()) {
+            data.copyInto(out, o)
+            o += data.size
+        }
+        val crc = crc32(out, typeStart, 4 + data.size)
+        writeIntBE(out, o, crc); o += 4
+        return o
+    }
+
+    private fun crc32(buf: ByteArray, off: Int, len: Int): Int {
+        var c = 0xFFFFFFFF.toInt()
+        for (i in off until off + len) {
+            c = c xor (buf[i].toInt() and 0xFF)
+            for (bit in 0 until 8) {
+                c = if ((c and 1) != 0) (c ushr 1) xor 0xEDB88320.toInt() else (c ushr 1)
+            }
+        }
+        return c xor 0xFFFFFFFF.toInt()
     }
 
     fun encodeBase64(bytes: ByteArray): String {

@@ -1,5 +1,6 @@
 /*
  * Copyright 2025 The Android Open Source Project
+ * Copyright 2026 Project Luta
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,6 +22,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.platform.DomComposeOwner
 import kotlinx.browser.document
 import org.w3c.dom.DocumentReadyState
+import org.w3c.dom.HTMLDivElement
 import org.w3c.dom.HTMLElement
 import org.w3c.dom.LOADING
 
@@ -37,7 +39,12 @@ fun ComposeViewport(
     )
 }
 
-private val activeContainerOwners = mutableMapOf<HTMLElement, DomComposeOwner>()
+private data class ActiveViewportEntry(
+    val owner: DomComposeOwner,
+    val hostViewport: HTMLElement,
+)
+
+private val activeContainerOwners = mutableMapOf<HTMLElement, ActiveViewportEntry>()
 
 @ExperimentalComposeUiApi
 fun ComposeViewport(
@@ -45,16 +52,36 @@ fun ComposeViewport(
     configure: ComposeViewportConfiguration.() -> Unit = {},
     content: @Composable () -> Unit = { }
 ) {
-    val existingOwner = activeContainerOwners[viewportContainer]
-    val restoredState = existingOwner?.saveState()
-    existingOwner?.dispose()
-    viewportContainer.innerHTML = ""
+    val existing = activeContainerOwners.remove(viewportContainer)
+    val restoredState = existing?.owner?.saveState()
+    existing?.owner?.dispose()
+    existing?.hostViewport?.remove()
+
+    // Non-destructive mount: never wipe `viewportContainer.innerHTML`, preserving host HTML
+    // elements (splash screens, overlay containers, scripts, MutationObservers) just like Skiko.
+    val isBodyMount = viewportContainer === document.body
+    val hostViewport = (document.createElement("div") as HTMLDivElement).also { el ->
+        el.setAttribute("data-luta-viewport", "true")
+        if (isBodyMount) {
+            el.style.position = "fixed"
+            el.style.left = "0px"
+            el.style.top = "0px"
+            el.style.width = "100vw"
+            el.style.height = "100vh"
+        } else {
+            el.style.position = "relative"
+            el.style.width = "100%"
+            el.style.height = "100%"
+        }
+        el.style.setProperty("overflow", "hidden")
+        viewportContainer.appendChild(el)
+    }
 
     val owner = DomComposeOwner(
-        rootContainer = viewportContainer,
+        rootContainer = hostViewport,
         initialSavedState = restoredState
     )
-    activeContainerOwners[viewportContainer] = owner
+    activeContainerOwners[viewportContainer] = ActiveViewportEntry(owner, hostViewport)
     owner.setContent(content)
 }
 

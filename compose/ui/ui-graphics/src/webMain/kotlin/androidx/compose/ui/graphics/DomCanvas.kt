@@ -54,7 +54,7 @@ class DomCanvas(
     val svgBuffer: Element? = null,
 ) : Canvas {
     override val drawsChildren: Boolean get() = false
-    val nativeCanvas = NativeCanvas(hostElement)
+    val nativeCanvas: NativeCanvas = org.jetbrains.skia.Canvas(this)
 
     private data class XorCircleRecord(val cx: Float, val cy: Float, val radius: Float)
     private val xorCircles = mutableListOf<XorCircleRecord>()
@@ -275,9 +275,122 @@ class DomCanvas(
         return defs
     }
 
+    private fun findDashEffect(effect: PathEffect?): DomDashPathEffect? = when (effect) {
+        is DomDashPathEffect -> effect
+        is DomChainPathEffect -> findDashEffect(effect.outer) ?: findDashEffect(effect.inner)
+        else -> null
+    }
+
+    private fun createColorFilterId(colorFilter: ColorFilter?, includeTintMatrix: Boolean = false): String? {
+        val nf = colorFilter?.nativeColorFilter ?: return null
+        val matrixValues: String? = when {
+            nf.colorMatrix != null -> {
+                val m = nf.colorMatrix.values
+                if (m.size < 20) null else buildString {
+                    for (row in 0 until 4) {
+                        val base = row * 5
+                        if (row > 0) append(' ')
+                        append(m[base]).append(' ')
+                        append(m[base + 1]).append(' ')
+                        append(m[base + 2]).append(' ')
+                        append(m[base + 3]).append(' ')
+                        append(m[base + 4] / 255f)
+                    }
+                }
+            }
+            nf.lightingMultiply != Color.Unspecified || nf.lightingAdd != Color.Unspecified -> {
+                val mul = if (nf.lightingMultiply != Color.Unspecified) nf.lightingMultiply else Color.White
+                val add = if (nf.lightingAdd != Color.Unspecified) nf.lightingAdd else Color.Transparent
+                "${mul.red} 0 0 0 ${add.red} " +
+                    "0 ${mul.green} 0 0 ${add.green} " +
+                    "0 0 ${mul.blue} 0 ${add.blue} " +
+                    "0 0 0 1 0"
+            }
+            includeTintMatrix && nf.tintColor != Color.Unspecified -> {
+                val c = nf.tintColor
+                when (nf.tintBlendMode) {
+                    BlendMode.Modulate ->
+                        "${c.red} 0 0 0 0 0 ${c.green} 0 0 0 0 0 ${c.blue} 0 0 0 0 0 ${c.alpha} 0"
+                    else ->
+                        // SrcIn / SrcAtop approximation: preserve source alpha, replace RGB with tint color
+                        "0 0 0 0 ${c.red} 0 0 0 0 ${c.green} 0 0 0 0 ${c.blue} 0 0 0 ${c.alpha} 0"
+                }
+            }
+            else -> null
+        }
+        if (matrixValues == null) return null
+        val svgRoot = svgBuffer ?: hostElement?.let { getOrCreateSvg(it) } ?: return null
+        val defs = getOrCreateDefs(svgRoot)
+        val filterId = "luta-cf-${++globalClipIdCounter}"
+        val filterEl = document.createElementNS(SVG_NS, "filter")
+        filterEl.setAttribute("id", filterId)
+        filterEl.setAttribute("color-interpolation-filters", "sRGB")
+        val fe = document.createElementNS(SVG_NS, "feColorMatrix")
+        fe.setAttribute("type", "matrix")
+        fe.setAttribute("values", matrixValues)
+        filterEl.appendChild(fe)
+        defs.appendChild(filterEl)
+        return filterId
+    }
+
+    private fun resolveSvgPaintValue(paint: Paint): String {
+        val spec = paint.shader?.gradientSpec
+        if (spec != null && spec.colors.isNotEmpty()) {
+            val svgRoot = svgBuffer ?: hostElement?.let { getOrCreateSvg(it) }
+            if (svgRoot != null) {
+                val defs = getOrCreateDefs(svgRoot)
+                val gradId = "luta-grad-${++globalClipIdCounter}"
+                val gradEl = when (spec.kind) {
+                    DomShaderKind.RADIAL -> document.createElementNS(SVG_NS, "radialGradient").apply {
+                        setAttribute("id", gradId)
+                        setAttribute("gradientUnits", "userSpaceOnUse")
+                        setAttribute("cx", spec.x1.toString())
+                        setAttribute("cy", spec.y1.toString())
+                        setAttribute("r", spec.radius.coerceAtLeast(0.001f).toString())
+                    }
+                    else -> document.createElementNS(SVG_NS, "linearGradient").apply {
+                        setAttribute("id", gradId)
+                        setAttribute("gradientUnits", "userSpaceOnUse")
+                        setAttribute("x1", spec.x1.toString())
+                        setAttribute("y1", spec.y1.toString())
+                        setAttribute("x2", spec.x2.toString())
+                        setAttribute("y2", spec.y2.toString())
+                    }
+                }
+                val spread = when (spec.tileMode) {
+                    TileMode.Repeated -> "repeat"
+                    TileMode.Mirror -> "reflect"
+                    else -> "pad"
+                }
+                gradEl.setAttribute("spreadMethod", spread)
+                val paintAlpha = paint.alpha.coerceIn(0f, 1f)
+                val count = (spec.colors.size - 1).coerceAtLeast(1)
+                for (idx in spec.colors.indices) {
+                    val c = spec.colors[idx]
+                    val offset = if (spec.colorStops != null && idx < spec.colorStops.size) {
+                        spec.colorStops[idx].coerceIn(0f, 1f)
+                    } else {
+                        idx.toFloat() / count
+                    }
+                    val stop = document.createElementNS(SVG_NS, "stop")
+                    stop.setAttribute("offset", "${offset * 100f}%")
+                    val r = (c.red * 255).toInt().coerceIn(0, 255)
+                    val g = (c.green * 255).toInt().coerceIn(0, 255)
+                    val b = (c.blue * 255).toInt().coerceIn(0, 255)
+                    stop.setAttribute("stop-color", "rgb($r, $g, $b)")
+                    stop.setAttribute("stop-opacity", (c.alpha * paintAlpha).coerceIn(0f, 1f).toString())
+                    gradEl.appendChild(stop)
+                }
+                defs.appendChild(gradEl)
+                return "url(#$gradId)"
+            }
+        }
+        return paint.color.toCssRgba()
+    }
+
     private fun applyStrokeAttrs(el: Element, paint: Paint) {
         el.setAttribute("fill", "none")
-        el.setAttribute("stroke", paint.color.toCssRgba())
+        el.setAttribute("stroke", resolveSvgPaintValue(paint))
         val sw = if (paint.strokeWidth > 0f) paint.strokeWidth else 1f
         el.setAttribute("stroke-width", sw.toString())
         val cap = when (paint.strokeCap) {
@@ -294,6 +407,16 @@ class DomCanvas(
         el.setAttribute("stroke-linejoin", join)
         if (paint.strokeMiterLimit > 0f && paint.strokeMiterLimit != 4f) {
             el.setAttribute("stroke-miterlimit", paint.strokeMiterLimit.toString())
+        }
+        val dash = findDashEffect(paint.pathEffect)
+        if (dash != null && dash.intervals.isNotEmpty()) {
+            el.setAttribute("stroke-dasharray", dash.intervals.joinToString(" "))
+            if (dash.phase != 0f) {
+                el.setAttribute("stroke-dashoffset", dash.phase.toString())
+            }
+        }
+        createColorFilterId(paint.colorFilter)?.let { fid ->
+            el.setAttribute("filter", "url(#$fid)")
         }
     }
 
@@ -506,7 +629,7 @@ class DomCanvas(
     override fun drawOval(left: Float, top: Float, right: Float, bottom: Float, paint: Paint) {
         if (!hasTarget()) return
         if (paint.blendMode == BlendMode.Clear) return
-        if (paint.color != Color.Unspecified && paint.style != PaintingStyle.Stroke && paint.color.alpha <= 0.001f) {
+        if (paint.shader == null && paint.color != Color.Unspecified && paint.style != PaintingStyle.Stroke && paint.color.alpha <= 0.001f) {
             return
         }
         val rx = (right - left) / 2f
@@ -520,7 +643,7 @@ class DomCanvas(
         if (paint.style == PaintingStyle.Stroke) {
             applyStrokeAttrs(ellipse, paint)
         } else {
-            ellipse.setAttribute("fill", paint.color.toCssRgba())
+            ellipse.setAttribute("fill", resolveSvgPaintValue(paint))
             ellipse.setAttribute("stroke", "none")
         }
         targetContainer().appendChild(ellipse)
@@ -544,7 +667,7 @@ class DomCanvas(
         if (!hasTarget()) return
         if (radius <= 0f || radius.isNaN()) return
         if (paint.blendMode == BlendMode.Clear) return
-        if (paint.color != Color.Unspecified && paint.style != PaintingStyle.Stroke && paint.color.alpha <= 0.001f) {
+        if (paint.shader == null && paint.color != Color.Unspecified && paint.style != PaintingStyle.Stroke && paint.color.alpha <= 0.001f) {
             return
         }
         val cx = center.x + currentTx
@@ -566,7 +689,7 @@ class DomCanvas(
         if (paint.style == PaintingStyle.Stroke) {
             applyStrokeAttrs(circle, paint)
         } else {
-            circle.setAttribute("fill", paint.color.toCssRgba())
+            circle.setAttribute("fill", resolveSvgPaintValue(paint))
             circle.setAttribute("stroke", "none")
         }
         appendShape(targetContainer(), circle, paint.blendMode)
@@ -584,7 +707,7 @@ class DomCanvas(
     ) {
         if (!hasTarget()) return
         if (paint.blendMode == BlendMode.Clear) return
-        if (paint.color != Color.Unspecified && paint.style != PaintingStyle.Stroke && paint.color.alpha <= 0.001f) {
+        if (paint.shader == null && paint.color != Color.Unspecified && paint.style != PaintingStyle.Stroke && paint.color.alpha <= 0.001f) {
             return
         }
         val rx = (right - left) / 2f
@@ -602,7 +725,7 @@ class DomCanvas(
             if (paint.style == PaintingStyle.Stroke) {
                 applyStrokeAttrs(ellipse, paint)
             } else {
-                ellipse.setAttribute("fill", paint.color.toCssRgba())
+                ellipse.setAttribute("fill", resolveSvgPaintValue(paint))
                 ellipse.setAttribute("stroke", "none")
             }
             targetContainer().appendChild(ellipse)
@@ -631,8 +754,11 @@ class DomCanvas(
         if (paint.style == PaintingStyle.Stroke) {
             applyStrokeAttrs(pathElement, paint)
         } else {
-            pathElement.setAttribute("fill", paint.color.toCssRgba())
+            pathElement.setAttribute("fill", resolveSvgPaintValue(paint))
             pathElement.setAttribute("stroke", "none")
+            createColorFilterId(paint.colorFilter)?.let { fid ->
+                pathElement.setAttribute("filter", "url(#$fid)")
+            }
         }
         targetContainer().appendChild(pathElement)
     }
@@ -640,7 +766,7 @@ class DomCanvas(
     override fun drawPath(path: Path, paint: Paint) {
         if (!hasTarget()) return
         if (paint.blendMode == BlendMode.Clear) return
-        if (paint.color != Color.Unspecified && paint.style != PaintingStyle.Stroke && paint.color.alpha <= 0.001f) {
+        if (paint.shader == null && paint.color != Color.Unspecified && paint.style != PaintingStyle.Stroke && paint.color.alpha <= 0.001f) {
             return
         }
         val domPath = path as? DomPath ?: return
@@ -657,8 +783,11 @@ class DomCanvas(
         if (paint.style == PaintingStyle.Stroke) {
             applyStrokeAttrs(pathElement, paint)
         } else {
-            pathElement.setAttribute("fill", paint.color.toCssRgba())
+            pathElement.setAttribute("fill", resolveSvgPaintValue(paint))
             pathElement.setAttribute("stroke", "none")
+            createColorFilterId(paint.colorFilter)?.let { fid ->
+                pathElement.setAttribute("filter", "url(#$fid)")
+            }
         }
 
         var nodeToAppend: Element = pathElement
@@ -745,6 +874,42 @@ class DomCanvas(
         }
     }
 
+    private fun uniquifyClonedSvgIds(root: Element) {
+        val idMap = mutableMapOf<String, String>()
+        val suffix = "-c${++globalClipIdCounter}"
+        fun collectIds(el: Element) {
+            val id = el.getAttribute("id")
+            if (!id.isNullOrEmpty()) {
+                val newId = "$id$suffix"
+                idMap[id] = newId
+                el.setAttribute("id", newId)
+            }
+            val children = el.children
+            for (i in 0 until children.length) {
+                children.item(i)?.let(::collectIds)
+            }
+        }
+        collectIds(root)
+        if (idMap.isEmpty()) return
+        val refAttrs = arrayOf("fill", "stroke", "clip-path", "mask", "filter")
+        fun rewriteRefs(el: Element) {
+            for (attr in refAttrs) {
+                val v = el.getAttribute(attr)
+                if (v != null && v.startsWith("url(#") && v.endsWith(")")) {
+                    val oldId = v.substring(5, v.length - 1)
+                    idMap[oldId]?.let { newId ->
+                        el.setAttribute(attr, "url(#$newId)")
+                    }
+                }
+            }
+            val children = el.children
+            for (i in 0 until children.length) {
+                children.item(i)?.let(::rewriteRefs)
+            }
+        }
+        rewriteRefs(root)
+    }
+
     override fun drawImageRect(
         image: ImageBitmap,
         srcOffset: IntOffset,
@@ -761,6 +926,7 @@ class DomCanvas(
         if (cachedSvg != null && cachedSvg.childElementCount > 0) {
             val cloned = cachedSvg.cloneNode(deep = true) as Element
             cloned.removeAttribute("data-luta-bitmap-buf")
+            uniquifyClonedSvgIds(cloned)
             val wrapper = document.createElementNS(SVG_NS, "g")
             val tx = dstOffset.x.toFloat() + currentTx
             val ty = dstOffset.y.toFloat() + currentTy
@@ -780,15 +946,20 @@ class DomCanvas(
             val tint = paint.colorFilter?.nativeColorFilter?.tintColor ?: Color.Unspecified
             if (tint != Color.Unspecified) {
                 applyTintToSvgSubtree(cloned, tint.toCssRgba())
+            } else {
+                createColorFilterId(paint.colorFilter)?.let { fid ->
+                    wrapper.setAttribute("filter", "url(#$fid)")
+                }
             }
             wrapper.appendChild(cloned)
             targetContainer().appendChild(wrapper)
             return
         }
 
-        // Path 2: Raster image (decoded PNG/JPEG data URL or network URL)
+        // Path 2: Raster image (decoded PNG/JPEG/WebP/GIF data URL or network URL)
         val host = hostElement ?: return
         val url = domImage.sourceUrl ?: return
+        val imgFilterId = createColorFilterId(paint.colorFilter, includeTintMatrix = true)
         val img = (document.createElement("img") as HTMLImageElement).also {
             it.setAttribute("data-luta-img", "true")
             it.style.position = "absolute"
@@ -801,6 +972,9 @@ class DomCanvas(
             if (paint.alpha < 1f) {
                 it.style.opacity = paint.alpha.toString()
             }
+            if (imgFilterId != null) {
+                it.style.setProperty("filter", "url(#$imgFilterId)")
+            }
             it.src = url
             it.setAttribute("decoding", "sync")
             insertBeforeChildNodes(host, it)
@@ -809,8 +983,72 @@ class DomCanvas(
         img.alt = ""
     }
 
-    override fun drawPoints(pointMode: PointMode, points: List<Offset>, paint: Paint) {}
-    override fun drawRawPoints(pointMode: PointMode, points: FloatArray, paint: Paint) {}
+    override fun drawPoints(pointMode: PointMode, points: List<Offset>, paint: Paint) {
+        if (!hasTarget() || points.isEmpty()) return
+        if (paint.blendMode == BlendMode.Clear) return
+        val container = targetContainer()
+        val sw = if (paint.strokeWidth > 0f) paint.strokeWidth else 1f
+        when (pointMode) {
+            PointMode.Points -> {
+                val colorCss = paint.color.toCssRgba()
+                val filterId = createColorFilterId(paint.colorFilter)
+                val r = sw / 2f
+                val isRound = paint.strokeCap == StrokeCap.Round
+                for (pt in points) {
+                    val x = pt.x + currentTx
+                    val y = pt.y + currentTy
+                    val shape = if (isRound) {
+                        document.createElementNS(SVG_NS, "circle").apply {
+                            setAttribute("cx", x.toString())
+                            setAttribute("cy", y.toString())
+                            setAttribute("r", r.toString())
+                        }
+                    } else {
+                        document.createElementNS(SVG_NS, "rect").apply {
+                            setAttribute("x", (x - r).toString())
+                            setAttribute("y", (y - r).toString())
+                            setAttribute("width", sw.toString())
+                            setAttribute("height", sw.toString())
+                        }
+                    }
+                    shape.setAttribute("fill", colorCss)
+                    shape.setAttribute("stroke", "none")
+                    if (filterId != null) shape.setAttribute("filter", "url(#$filterId)")
+                    container.appendChild(shape)
+                }
+            }
+            PointMode.Lines -> {
+                var i = 0
+                while (i + 1 < points.size) {
+                    drawLine(points[i], points[i + 1], paint)
+                    i += 2
+                }
+            }
+            PointMode.Polygon -> {
+                if (points.size < 2) return
+                val poly = document.createElementNS(SVG_NS, "polyline")
+                val sb = StringBuilder()
+                for (idx in points.indices) {
+                    if (idx > 0) sb.append(' ')
+                    sb.append(points[idx].x + currentTx).append(',').append(points[idx].y + currentTy)
+                }
+                poly.setAttribute("points", sb.toString())
+                applyStrokeAttrs(poly, paint)
+                container.appendChild(poly)
+            }
+        }
+    }
+
+    override fun drawRawPoints(pointMode: PointMode, points: FloatArray, paint: Paint) {
+        if (!hasTarget() || points.size < 2) return
+        val count = points.size / 2
+        val list = ArrayList<Offset>(count)
+        for (i in 0 until count) {
+            list.add(Offset(points[i * 2], points[i * 2 + 1]))
+        }
+        drawPoints(pointMode, list, paint)
+    }
+
     override fun drawVertices(vertices: Vertices, blendMode: BlendMode, paint: Paint) {}
     override fun enableZ() {}
     override fun disableZ() {}
@@ -819,7 +1057,9 @@ class DomCanvas(
         var scan = host.firstChild
         while (scan != null) {
             val isChildNode = (scan as? HTMLElement)?.let {
-                it.hasAttribute("data-luta-node") || it.hasAttribute("data-luta-shadow-for")
+                it.hasAttribute("data-luta-node") ||
+                    it.hasAttribute("data-luta-shadow-for") ||
+                    it.hasAttribute("data-luta-interop")
             } == true
             if (isChildNode) {
                 host.insertBefore(decoration, scan)

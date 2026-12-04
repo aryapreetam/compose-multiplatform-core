@@ -51,11 +51,14 @@ import androidx.compose.ui.focus.PlatformFocusOwner
 import androidx.compose.ui.geometry.MutableRect
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Canvas
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.DomCanvas
 import androidx.compose.ui.graphics.GraphicsContext
 import androidx.compose.ui.graphics.Matrix
+import androidx.compose.ui.graphics.OffsetEffect
+import androidx.compose.ui.graphics.RenderEffect
 import androidx.compose.ui.graphics.ReusableGraphicsLayerScope
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedback
@@ -92,7 +95,17 @@ import androidx.compose.ui.node.Owner
 import androidx.compose.ui.node.OwnerSnapshotObserver
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.semantics.EmptySemanticsModifier
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.DomFontRegistry
+import androidx.compose.ui.viewinterop.DomWebInteropViewHolder
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.navigationevent.NavigationEventDispatcher
+import androidx.navigationevent.NavigationEventDispatcherOwner
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsOwner
@@ -339,9 +352,22 @@ internal class DomComposeOwner(
     private val pointerInputEventProcessor = PointerInputEventProcessor(root)
     private val endApplyChangesListeners = mutableListOf<() -> Unit>()
 
+    private val domLifecycleOwner = object : LifecycleOwner {
+        val registry: LifecycleRegistry = LifecycleRegistry.createUnsafe(this)
+        override val lifecycle: Lifecycle get() = registry
+    }
+    private val domViewModelStoreOwner = object : ViewModelStoreOwner {
+        override val viewModelStore: ViewModelStore = ViewModelStore()
+    }
+    private val domNavigationEventDispatcherOwner = object : NavigationEventDispatcherOwner {
+        override val navigationEventDispatcher: NavigationEventDispatcher = NavigationEventDispatcher()
+    }
+
     private val recomposer = Recomposer(coroutineContext)
     private val composition = Composition(DefaultUiApplier(root), recomposer)
     private var isLayoutPassScheduled = false
+    private var isSyncingDom = false
+    private var unregisterFontLoadedListener: (() -> Unit)? = null
     private var lastPointerUpTimestamp: Double = 0.0
     private val onCommitAffectingDraw: (LayoutNode) -> Unit = { node ->
         nodeStateMap[node]?.drawDirty = true
@@ -368,7 +394,9 @@ internal class DomComposeOwner(
         root.attach(this)
         _layoutNodes[root.semanticsId] = root
         if (!isPopup) {
-            rootContainer.style.position = "relative"
+            if (rootContainer.style.position.isEmpty()) {
+                rootContainer.style.position = "relative"
+            }
             rootContainer.style.setProperty("overflow", "clip")
             rootContainer.style.setProperty("user-select", "none")
             rootContainer.style.setProperty("-webkit-user-select", "none")
@@ -381,6 +409,21 @@ internal class DomComposeOwner(
         setupSystemThemeObserver()
         setupPointerEvents()
         setupKeyboardEvents()
+
+        domLifecycleOwner.registry.currentState = Lifecycle.State.RESUMED
+        unregisterFontLoadedListener = DomFontRegistry.addOnFontLoadedListener {
+            invalidateTreeForFontLoad(root)
+            requestLayoutPass()
+        }
+    }
+
+    private fun invalidateTreeForFontLoad(node: LayoutNode) {
+        nodeStateMap[node]?.drawDirty = true
+        node.invalidateMeasurements()
+        val children = node.children
+        for (i in 0 until children.size) {
+            invalidateTreeForFontLoad(children[i])
+        }
     }
 
     private fun detectSystemTheme(): SystemTheme {
@@ -572,6 +615,9 @@ internal class DomComposeOwner(
                         LocalPlatformWindowInsets provides EmptyPlatformWindowInsets,
                         LocalSystemTheme provides systemThemeState.value,
                         LocalSaveableStateRegistry provides saveableStateRegistry,
+                        androidx.lifecycle.compose.LocalLifecycleOwner provides domLifecycleOwner,
+                        LocalInternalViewModelStoreOwner provides domViewModelStoreOwner,
+                        LocalInternalNavigationEventDispatcherOwner provides domNavigationEventDispatcherOwner,
                         content = content
                     )
                 }
@@ -609,7 +655,12 @@ internal class DomComposeOwner(
         }
         measureAndLayoutDelegate.measureAndLayout()
         measureAndLayoutDelegate.dispatchOnPositionedCallbacks()
-        syncNodeTreeToDom(rootNode)
+        isSyncingDom = true
+        try {
+            syncNodeTreeToDom(rootNode)
+        } finally {
+            isSyncingDom = false
+        }
 
         if (isPopup) {
             onPopupLayoutChange?.invoke(rootNode.width, rootNode.height)
@@ -619,7 +670,12 @@ internal class DomComposeOwner(
     override fun measureAndLayout(layoutNode: LayoutNode, constraints: Constraints) {
         measureAndLayoutDelegate.measureAndLayout(layoutNode, constraints)
         measureAndLayoutDelegate.dispatchOnPositionedCallbacks()
-        syncNodeTreeToDom(layoutNode)
+        isSyncingDom = true
+        try {
+            syncNodeTreeToDom(layoutNode)
+        } finally {
+            isSyncingDom = false
+        }
     }
 
     override fun forceMeasureTheSubtree(layoutNode: LayoutNode, affectsLookahead: Boolean) {
@@ -753,7 +809,55 @@ internal class DomComposeOwner(
             val testTag = config?.getOrNull(SemanticsProperties.TestTag) ?: mergedConfig?.getOrNull(SemanticsProperties.TestTag)
             if (!testTag.isNullOrEmpty()) {
                 element.setAttribute("data-testid", testTag)
+            } else {
+                element.removeAttribute("data-testid")
             }
+
+            // Full W3C ARIA semantics projection from Compose SemanticsConfiguration
+            val contentDescList = config?.getOrNull(SemanticsProperties.ContentDescription)
+                ?: mergedConfig?.getOrNull(SemanticsProperties.ContentDescription)
+            val contentDesc = contentDescList?.filter { it.isNotEmpty() }?.joinToString(", ")
+            if (!contentDesc.isNullOrEmpty()) {
+                element.setAttribute("aria-label", contentDesc)
+            } else {
+                element.removeAttribute("aria-label")
+            }
+
+            val stateDesc = config?.getOrNull(SemanticsProperties.StateDescription)
+                ?: mergedConfig?.getOrNull(SemanticsProperties.StateDescription)
+            if (!stateDesc.isNullOrEmpty()) {
+                element.setAttribute("aria-description", stateDesc)
+            } else {
+                element.removeAttribute("aria-description")
+            }
+
+            val hasError = config?.contains(SemanticsProperties.Error) == true ||
+                mergedConfig?.contains(SemanticsProperties.Error) == true
+            if (hasError) {
+                element.setAttribute("aria-invalid", "true")
+            } else {
+                element.removeAttribute("aria-invalid")
+            }
+
+            val liveRegion = config?.getOrNull(SemanticsProperties.LiveRegion)
+                ?: mergedConfig?.getOrNull(SemanticsProperties.LiveRegion)
+            when (liveRegion) {
+                LiveRegionMode.Assertive -> element.setAttribute("aria-live", "assertive")
+                LiveRegionMode.Polite -> element.setAttribute("aria-live", "polite")
+                else -> element.removeAttribute("aria-live")
+            }
+
+            @Suppress("DEPRECATION")
+            val isHiddenFromA11y = config?.contains(SemanticsProperties.HideFromAccessibility) == true ||
+                config?.contains(SemanticsProperties.InvisibleToUser) == true
+            if (isHiddenFromA11y) {
+                element.setAttribute("aria-hidden", "true")
+            } else {
+                element.removeAttribute("aria-hidden")
+            }
+
+            val isHeading = config?.contains(SemanticsProperties.Heading) == true ||
+                mergedConfig?.contains(SemanticsProperties.Heading) == true
 
             if (isCheckbox) {
                 element.setAttribute("role", "checkbox")
@@ -795,6 +899,28 @@ internal class DomComposeOwner(
                 val selected = mergedConfig?.getOrNull(SemanticsProperties.Selected)
                     ?: config?.getOrNull(SemanticsProperties.Selected) ?: false
                 element.setAttribute("aria-selected", selected.toString())
+            } else if (isButton) {
+                element.setAttribute("role", "button")
+            } else if (role == Role.Image) {
+                element.setAttribute("role", "img")
+            } else if (role == Role.DropdownList) {
+                element.setAttribute("role", "combobox")
+            } else if (role == Role.ValuePicker) {
+                element.setAttribute("role", "spinbutton")
+            } else if (role == Role.Carousel) {
+                element.setAttribute("role", "region")
+            } else if (isHeading) {
+                element.setAttribute("role", "heading")
+            }
+
+            if (!isTab && !isCheckbox && !isRadioButton && !isSwitch) {
+                val selectedAttr = config?.getOrNull(SemanticsProperties.Selected)
+                    ?: mergedConfig?.getOrNull(SemanticsProperties.Selected)
+                if (selectedAttr != null) {
+                    element.setAttribute("aria-selected", selectedAttr.toString())
+                } else {
+                    element.removeAttribute("aria-selected")
+                }
             }
 
             if (isSlider) {
@@ -886,6 +1012,15 @@ internal class DomComposeOwner(
             state.lastHeight = nodeH
         }
 
+        // Mount native WebElementView interop host directly inside its LayoutNode DOM element
+        val interopHolder = node.interopViewFactoryHolder as? DomWebInteropViewHolder<*>
+        if (interopHolder != null) {
+            if (interopHolder.wrapperElement.parentElement !== hostEl) {
+                hostEl.appendChild(interopHolder.wrapperElement)
+            }
+            hostEl.style.setProperty("pointer-events", "auto")
+        }
+
         var redrewSelf = false
         var xorCirclesForNode: List<androidx.compose.ui.graphics.XorDstOverCircle>? = null
 
@@ -933,6 +1068,7 @@ internal class DomComposeOwner(
             hostEl.style.borderRadius = ""
             hostEl.style.setProperty("overflow", "visible")
             hostEl.style.setProperty("clip-path", "")
+            hostEl.style.setProperty("filter", "")
             hostEl.style.opacity = "1"
             hostEl.style.background = ""
             hostEl.style.backgroundColor = if (state.isButton) "transparent" else ""
@@ -1104,6 +1240,7 @@ internal class DomComposeOwner(
         snapshotObserver.clear(node)
         rectManager.remove(node)
         val el = nodeDomMap.remove(node)
+        (node.interopViewFactoryHolder as? DomWebInteropViewHolder<*>)?.wrapperElement?.remove()
         el?.remove()
         shadowDomMap.remove(node)?.remove()
         nodeStateMap.remove(node)
@@ -1131,6 +1268,7 @@ internal class DomComposeOwner(
         var currentClip: Boolean = false
         var currentAlpha: Float = 1f
         var currentShape: Shape? = null
+        var currentRenderEffect: RenderEffect? = explicitLayer?.renderEffect
         var layerSize: IntSize = IntSize.Zero
         var layerPosition: IntOffset = IntOffset.Zero
         var layerScaleX: Float = 1f
@@ -1140,6 +1278,26 @@ internal class DomComposeOwner(
         var layerTranslationY: Float = 0f
         var layerPivotX: Float = 0.5f
         var layerPivotY: Float = 0.5f
+
+        fun renderEffectToCssFilter(effect: RenderEffect?): String {
+            if (effect == null) return ""
+            val parts = mutableListOf<String>()
+            var curr: RenderEffect? = effect
+            while (curr != null) {
+                when (curr) {
+                    is BlurEffect -> {
+                        val radiusPx = ((curr.radiusX + curr.radiusY) * 0.5f).coerceAtLeast(0f)
+                        if (radiusPx > 0f) parts.add("blur(${radiusPx}px)")
+                        curr = curr.renderEffect
+                    }
+                    is OffsetEffect -> {
+                        curr = curr.renderEffect
+                    }
+                    else -> curr = null
+                }
+            }
+            return parts.joinToString(" ")
+        }
 
         fun markLayerDirty() {
             ownerNode?.let { node ->
@@ -1152,6 +1310,30 @@ internal class DomComposeOwner(
 
         return object : OwnedLayer {
             override fun updateLayerProperties(scope: ReusableGraphicsLayerScope) {
+                val nextElevation = if (explicitLayer != null) {
+                    explicitLayer.shadowElevation
+                } else {
+                    scope.shadowElevation
+                }
+                val nextAmbientColor = explicitLayer?.ambientShadowColor ?: scope.ambientShadowColor
+                val nextSpotColor = explicitLayer?.spotShadowColor ?: scope.spotShadowColor
+                val nextRenderEffect = explicitLayer?.renderEffect ?: scope.renderEffect
+
+                val changed = layerScaleX != scope.scaleX ||
+                    layerScaleY != scope.scaleY ||
+                    layerRotationZ != scope.rotationZ ||
+                    layerTranslationX != scope.translationX ||
+                    layerTranslationY != scope.translationY ||
+                    layerPivotX != scope.transformOrigin.pivotFractionX ||
+                    layerPivotY != scope.transformOrigin.pivotFractionY ||
+                    currentElevation != nextElevation ||
+                    currentAmbientShadowColor != nextAmbientColor ||
+                    currentSpotShadowColor != nextSpotColor ||
+                    currentClip != scope.clip ||
+                    currentAlpha != scope.alpha ||
+                    currentShape != scope.shape ||
+                    currentRenderEffect != nextRenderEffect
+
                 layerScaleX = scope.scaleX
                 layerScaleY = scope.scaleY
                 layerRotationZ = scope.rotationZ
@@ -1172,17 +1354,17 @@ internal class DomComposeOwner(
                     inverseTransform.reset()
                 }
 
-                currentElevation = if (explicitLayer != null) {
-                    explicitLayer.shadowElevation
-                } else {
-                    scope.shadowElevation
-                }
-                currentAmbientShadowColor = explicitLayer?.ambientShadowColor ?: scope.ambientShadowColor
-                currentSpotShadowColor = explicitLayer?.spotShadowColor ?: scope.spotShadowColor
+                currentElevation = nextElevation
+                currentAmbientShadowColor = nextAmbientColor
+                currentSpotShadowColor = nextSpotColor
                 currentClip = scope.clip
                 currentAlpha = scope.alpha
                 currentShape = scope.shape
+                currentRenderEffect = nextRenderEffect
                 markLayerDirty()
+                if (changed && !isSyncingDom) {
+                    requestLayoutPass()
+                }
             }
 
             override fun isInLayer(position: Offset): Boolean = true
@@ -1234,6 +1416,15 @@ internal class DomComposeOwner(
                 if (host != null) {
                     currentDrawingAccumAlpha *= currentAlpha
                     host.style.opacity = currentDrawingAccumAlpha.toString()
+
+                    val cssFilter = renderEffectToCssFilter(currentRenderEffect)
+                    if (cssFilter.isNotEmpty()) {
+                        val existingFilter = host.style.getPropertyValue("filter")
+                        host.style.setProperty(
+                            "filter",
+                            if (existingFilter.isNotEmpty()) "$existingFilter $cssFilter" else cssFilter
+                        )
+                    }
 
                     val hasLayerTransform = layerScaleX != 1f || layerScaleY != 1f ||
                         layerRotationZ != 0f || layerTranslationX != 0f || layerTranslationY != 0f
@@ -1287,7 +1478,11 @@ internal class DomComposeOwner(
                             if (shadowDiv.style.display == "none") shadowDiv.style.display = ""
                             val sx = currentDrawingLocalOffset.x.toFloat() + tx + layerTranslationX
                             val sy = currentDrawingLocalOffset.y.toFloat() + ty + layerTranslationY
-                            shadowDiv.style.transform = "translate3d(${sx}px, ${sy}px, 0px)"
+                            shadowDiv.style.setProperty("transform-origin", "${layerPivotX * 100f}% ${layerPivotY * 100f}%")
+                            val shadowTransform = StringBuilder("translate3d(${sx}px, ${sy}px, 0px)")
+                            if (layerRotationZ != 0f) shadowTransform.append(" rotate(${layerRotationZ}deg)")
+                            if (layerScaleX != 1f || layerScaleY != 1f) shadowTransform.append(" scale($layerScaleX, $layerScaleY)")
+                            shadowDiv.style.transform = shadowTransform.toString()
                             shadowDiv.style.width = "${layerW}px"
                             shadowDiv.style.height = "${layerH}px"
                             shadowDiv.style.borderRadius = radiusCss
@@ -1444,6 +1639,11 @@ internal class DomComposeOwner(
         Offset(localPosition.x + windowOffset.x, localPosition.y + windowOffset.y)
 
     fun dispose() {
+        domLifecycleOwner.registry.currentState = Lifecycle.State.DESTROYED
+        domNavigationEventDispatcherOwner.navigationEventDispatcher.dispose()
+        domViewModelStoreOwner.viewModelStore.clear()
+        unregisterFontLoadedListener?.invoke()
+        unregisterFontLoadedListener = null
         domTextInputService.dispose()
         snapshotObserver.stopObserving()
         composition.dispose()

@@ -17,6 +17,7 @@
 package androidx.compose.ui.graphics
 
 import androidx.compose.ui.graphics.colorspace.ColorSpaces
+import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.Image
 
 fun Image.toComposeImageBitmap(): ImageBitmap =
@@ -27,5 +28,37 @@ fun Image.toComposeImageBitmap(): ImageBitmap =
         hasAlpha = true,
         colorSpace = ColorSpaces.Srgb,
         sourceUrl = dataUrl,
-        pixelsArgb = pixelsArgb
+        pixelsArgb = pixelsArgb,
     )
+
+fun Bitmap.asComposeImageBitmap(): ImageBitmap =
+    DomImageBitmap(
+        width = width,
+        height = height,
+        config = ImageBitmapConfig.Argb8888,
+        hasAlpha = !isOpaque,
+        colorSpace = ColorSpaces.Srgb,
+        sourceUrl = ensureDataUrl(),
+        pixelsArgb = pixelsArgb,
+    )
+
+fun ImageBitmap.asSkiaBitmap(): Bitmap {
+    val bmp = Bitmap()
+    val w = width.coerceAtLeast(0)
+    val h = height.coerceAtLeast(0)
+    bmp.allocN32Pixels(w, h, opaque = !hasAlpha)
+    val dom = this as? DomImageBitmap
+    if (dom != null) {
+        dom.pixelsArgb?.let { src ->
+            if (src.size == bmp.pixelsArgb.size) {
+                src.copyInto(bmp.pixelsArgb)
+                bmp.hasExplicitPixels = true
+            }
+        }
+        bmp.dataUrl = dom.sourceUrl
+    }
+    return bmp
+}
+
+fun org.jetbrains.skia.Canvas.asComposeCanvas(): Canvas =
+    this.domCanvas ?: DomCanvas()
