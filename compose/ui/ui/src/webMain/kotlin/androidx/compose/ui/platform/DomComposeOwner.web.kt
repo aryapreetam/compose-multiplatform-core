@@ -253,14 +253,23 @@ internal class DomComposeOwner(
 
     override val focusOwner: FocusOwner = FocusOwnerImpl(platformFocusOwner, this)
 
-    override val windowInfo: WindowInfo = object : WindowInfo {
-        override val isWindowFocused: Boolean get() = true
-        override val keyboardModifiers: PointerKeyboardModifiers get() = PointerKeyboardModifiers(0)
-        override val containerSize: IntSize
-            get() = IntSize(
-                if (!isPopup && rootContainer.clientWidth > 0) rootContainer.clientWidth else window.innerWidth,
-                if (!isPopup && rootContainer.clientHeight > 0) rootContainer.clientHeight else window.innerHeight
-            )
+    private val windowInfoImpl = WindowInfoImpl().apply {
+        isWindowFocused = true
+    }
+
+    override val windowInfo: WindowInfo get() = windowInfoImpl
+
+    private fun syncWindowInfoSize(): Pair<Int, Int> {
+        val w = (if (!isPopup && rootContainer.clientWidth > 0) rootContainer.clientWidth else window.innerWidth).coerceAtLeast(0)
+        val h = (if (!isPopup && rootContainer.clientHeight > 0) rootContainer.clientHeight else window.innerHeight).coerceAtLeast(0)
+        val nextSize = IntSize(w, h)
+        if (windowInfoImpl.containerSize != nextSize) {
+            windowInfoImpl.containerSize = nextSize
+            windowInfoImpl.containerDpSize = with(density) {
+                DpSize(w.toDp(), h.toDp())
+            }
+        }
+        return w to h
     }
 
     override val retainedValuesStore: RetainedValuesStore = ForgetfulRetainedValuesStore
@@ -402,7 +411,12 @@ internal class DomComposeOwner(
             rootContainer.style.setProperty("-webkit-user-select", "none")
         }
 
-        val onResize: (org.w3c.dom.events.Event) -> Unit = { requestLayoutPass() }
+        syncWindowInfoSize()
+        val onResize: (org.w3c.dom.events.Event) -> Unit = {
+            syncWindowInfoSize()
+            Snapshot.sendApplyNotifications()
+            requestLayoutPass()
+        }
         onResizeListener = onResize
         window.addEventListener("resize", onResize)
 
@@ -642,8 +656,7 @@ internal class DomComposeOwner(
         if (!rootNode.isAttached) return
         drainEndApplyChangesListeners()
 
-        val w = if (rootContainer.clientWidth > 0 && !isPopup) rootContainer.clientWidth else window.innerWidth
-        val h = if (rootContainer.clientHeight > 0 && !isPopup) rootContainer.clientHeight else window.innerHeight
+        val (w, h) = syncWindowInfoSize()
 
         if (w > 0 && h > 0) {
             val constraints = if (isPopup) {
@@ -1071,6 +1084,7 @@ internal class DomComposeOwner(
             hostEl.style.setProperty("filter", "")
             hostEl.style.opacity = "1"
             hostEl.style.background = ""
+            hostEl.removeAttribute("data-luta-gradient")
             hostEl.style.backgroundColor = if (state.isButton) "transparent" else ""
 
             try {
@@ -1446,8 +1460,10 @@ internal class DomComposeOwner(
                         // Calibrated to Skia ShadowUtils (LegacyRenderNodeLayer.skiko.kt):
                         // light at (0, -300dp, 600dp), ambientAlpha=0.039..0.06, spotAlpha=0.19
                         val zRatio = dp / (600f - dp).coerceAtLeast(100f)
-                        val spotX = ((layerW / 2f) * zRatio).coerceIn(0f, dp * 0.35f)
-                        val spotY = (dp * 0.45f + (layerH / 2f) * zRatio * 0.25f).coerceIn(1f, dp * 0.75f)
+                        val maxSpotX = (dp * 0.35f).coerceAtLeast(0f)
+                        val maxSpotY = (dp * 0.75f).coerceAtLeast(0f)
+                        val spotX = ((layerW / 2f) * zRatio).coerceIn(0f, maxSpotX)
+                        val spotY = (dp * 0.45f + (layerH / 2f) * zRatio * 0.25f).coerceIn(minOf(1f, maxSpotY), maxSpotY)
                         val spotBlur = (dp * 1.35f).coerceAtLeast(2f)
                         val ambientBlur = (dp * 0.75f).coerceAtLeast(1.5f)
                         fun shadowRgba(c: Color, factor: Float): String {

@@ -815,6 +815,12 @@ class Canvas : Managed {
     private val onDataUrl: ((String?) -> Unit)?
     private var saveDepth: Int = 1
 
+    internal fun applyExternalDataUrl(url: String?) {
+        if (url != null) {
+            onDataUrl?.invoke(url)
+        }
+    }
+
     constructor(bitmap: Bitmap, surfaceProps: SurfaceProps = SurfaceProps()) {
         this.domCanvas = null
         this.targetBitmap = bitmap

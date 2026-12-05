@@ -263,6 +263,32 @@ class DomCanvas(
         return getOrCreateSvg(host)
     }
 
+    private fun applyFullElementShaderGradient(host: HTMLElement, shaderGradient: String) {
+        val existingImage = host.style.backgroundImage.trim()
+        host.style.backgroundImage = if (existingImage.isNotEmpty() && existingImage != "none") {
+            "$shaderGradient, $existingImage"
+        } else {
+            shaderGradient
+        }
+        host.setAttribute("data-luta-gradient", "true")
+    }
+
+    private fun applyFullElementSolidFill(host: HTMLElement, color: Color) {
+        val css = color.toCssRgba()
+        val existingImage = host.style.backgroundImage.trim()
+        if (existingImage.isNotEmpty() && existingImage != "none") {
+            if (color.alpha >= 0.999f) {
+                host.style.backgroundImage = ""
+                host.removeAttribute("data-luta-gradient")
+                host.style.backgroundColor = css
+            } else {
+                host.style.backgroundImage = "linear-gradient($css, $css), $existingImage"
+            }
+        } else {
+            host.style.backgroundColor = css
+        }
+    }
+
     private fun getOrCreateDefs(svg: Element): Element {
         val existing = defsElement ?: svg.querySelector(":scope > defs")
         if (existing != null) {
@@ -477,8 +503,7 @@ class DomCanvas(
         val shaderGradient = paint.shader?.cssGradient
         if (shaderGradient != null) {
             if (isFullElement) {
-                host.style.background = shaderGradient
-                host.setAttribute("data-luta-gradient", "true")
+                applyFullElementShaderGradient(host, shaderGradient)
             } else {
                 val gradDiv = (document.createElement("div") as HTMLElement).also {
                     it.setAttribute("data-luta-gradient", "true")
@@ -519,7 +544,7 @@ class DomCanvas(
                 val strokeW = if (paint.strokeWidth > 0f) paint.strokeWidth else 1f
                 host.style.border = "${strokeW}px solid ${paint.color.toCssRgba()}"
             } else {
-                host.style.backgroundColor = paint.color.toCssRgba()
+                applyFullElementSolidFill(host, paint.color)
             }
         }
     }
@@ -572,8 +597,7 @@ class DomCanvas(
         val shaderGradient = paint.shader?.cssGradient
         if (shaderGradient != null) {
             if (isFullElement) {
-                host.style.background = shaderGradient
-                host.setAttribute("data-luta-gradient", "true")
+                applyFullElementShaderGradient(host, shaderGradient)
                 host.style.borderRadius = "${radiusX}px"
                 host.style.setProperty("overflow", "hidden")
             } else {
@@ -619,7 +643,7 @@ class DomCanvas(
                 val strokeW = if (paint.strokeWidth > 0f) paint.strokeWidth else 1f
                 host.style.border = "${strokeW}px solid ${paint.color.toCssRgba()}"
             } else {
-                host.style.backgroundColor = paint.color.toCssRgba()
+                applyFullElementSolidFill(host, paint.color)
             }
         }
         host.style.borderRadius = "${radiusX}px"

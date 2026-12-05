@@ -186,7 +186,11 @@ class SVGDOM(data: Data) : RefCnt() {
     }
 
     fun render(canvas: Canvas): SVGDOM {
-        val dc = canvas.domCanvas ?: return this
+        val dc = canvas.domCanvas
+        if (dc == null) {
+            canvas.applyExternalDataUrl(dataUrl)
+            return this
+        }
         val w = containerW.toInt().coerceAtLeast(1)
         val h = containerH.toInt().coerceAtLeast(1)
         val bmp = DomImageBitmap(
