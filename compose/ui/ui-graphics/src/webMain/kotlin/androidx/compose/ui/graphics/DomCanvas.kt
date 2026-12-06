@@ -80,19 +80,26 @@ class DomCanvas(
     val translationY: Float get() = currentTy
 
     private var defsElement: Element? = null
-    private var currentContainer: Element? = null
+
+    private sealed class PendingSvgOp {
+        var materialized: Element? = null
+        class Clip(val outline: Outline?, val size: IntSize, val tx: Float, val ty: Float) : PendingSvgOp()
+        class Transform(val transformCss: String) : PendingSvgOp()
+        class Opacity(val alpha: Float, val tx: Float, val ty: Float) : PendingSvgOp()
+    }
+    private val pendingSvgOps = mutableListOf<PendingSvgOp>()
 
     private data class CanvasState(
         val tx: Float,
         val ty: Float,
-        val container: Element?
+        val pendingOpCount: Int,
     )
     private val stateStack = mutableListOf<CanvasState>()
 
     private fun hasTarget(): Boolean = hostElement != null || svgBuffer != null
 
     override fun save() {
-        stateStack.add(CanvasState(currentTx, currentTy, currentContainer))
+        stateStack.add(CanvasState(currentTx, currentTy, pendingSvgOps.size))
     }
 
     override fun restore() {
@@ -100,26 +107,26 @@ class DomCanvas(
             val state = stateStack.removeAt(stateStack.lastIndex)
             currentTx = state.tx
             currentTy = state.ty
-            currentContainer = state.container
+            while (pendingSvgOps.size > state.pendingOpCount) {
+                pendingSvgOps.removeAt(pendingSvgOps.lastIndex)
+            }
         } else {
             currentTx = 0f
             currentTy = 0f
-            currentContainer = null
+            pendingSvgOps.clear()
         }
     }
 
     override fun saveLayer(bounds: Rect, paint: Paint) {
         save()
         if (hasTarget() && paint.alpha < 1f) {
-            val g = document.createElementNS(SVG_NS, "g")
-            g.setAttribute("opacity", paint.alpha.toString())
-            if (currentTx != 0f || currentTy != 0f) {
-                g.setAttribute("transform", "translate($currentTx, $currentTy)")
+            val tx = currentTx
+            val ty = currentTy
+            if (tx != 0f || ty != 0f) {
                 currentTx = 0f
                 currentTy = 0f
             }
-            targetContainer().appendChild(g)
-            currentContainer = g
+            pendingSvgOps.add(PendingSvgOp.Opacity(paint.alpha, tx, ty))
         }
     }
 
@@ -130,7 +137,6 @@ class DomCanvas(
 
     private fun pushTransformGroup(op: String) {
         if (!hasTarget()) return
-        val g = document.createElementNS(SVG_NS, "g")
         val transformValue = if (currentTx != 0f || currentTy != 0f) {
             val prefix = "translate($currentTx, $currentTy) "
             currentTx = 0f
@@ -139,9 +145,7 @@ class DomCanvas(
         } else {
             op
         }
-        g.setAttribute("transform", transformValue)
-        targetContainer().appendChild(g)
-        currentContainer = g
+        pendingSvgOps.add(PendingSvgOp.Transform(transformValue))
     }
 
     override fun scale(sx: Float, sy: Float) {
@@ -180,72 +184,96 @@ class DomCanvas(
 
     fun pushLayerClipOutline(outline: Outline?, size: IntSize) {
         if (!hasTarget()) return
-        val svgRoot = svgBuffer ?: getOrCreateSvg(hostElement!!)
-        val defs = getOrCreateDefs(svgRoot)
-        val clipId = "luta-clip-${++globalClipIdCounter}"
-        val clipPath = document.createElementNS(SVG_NS, "clipPath")
-        clipPath.setAttribute("id", clipId)
+        pendingSvgOps.add(PendingSvgOp.Clip(outline, size, currentTx, currentTy))
+    }
 
-        when (outline) {
-            is Outline.Rounded -> {
-                val rr = outline.roundRect
-                val isUniform = rr.topLeftCornerRadius.x == rr.topRightCornerRadius.x &&
-                    rr.topLeftCornerRadius.x == rr.bottomRightCornerRadius.x &&
-                    rr.topLeftCornerRadius.x == rr.bottomLeftCornerRadius.x &&
-                    rr.topLeftCornerRadius.x == rr.topLeftCornerRadius.y
-                if (isUniform) {
-                    val rect = document.createElementNS(SVG_NS, "rect")
-                    rect.setAttribute("x", (rr.left + currentTx).toString())
-                    rect.setAttribute("y", (rr.top + currentTy).toString())
-                    rect.setAttribute("width", rr.width.toString())
-                    rect.setAttribute("height", rr.height.toString())
-                    rect.setAttribute("rx", rr.topLeftCornerRadius.x.toString())
-                    rect.setAttribute("ry", rr.topLeftCornerRadius.y.toString())
-                    clipPath.appendChild(rect)
-                } else {
-                    val domPath = (outline.roundRectPath as? DomPath) ?: DomPath().apply { addRoundRect(rr) }
-                    val path = document.createElementNS(SVG_NS, "path")
-                    path.setAttribute("d", domPath.toSvgPathData())
-                    if (currentTx != 0f || currentTy != 0f) {
-                        path.setAttribute("transform", "translate($currentTx, $currentTy)")
-                    }
-                    clipPath.appendChild(path)
+    private fun materializeSvgOp(svgRoot: Element, parent: Element, op: PendingSvgOp): Element {
+        return when (op) {
+            is PendingSvgOp.Opacity -> {
+                val g = document.createElementNS(SVG_NS, "g")
+                g.setAttribute("opacity", op.alpha.toString())
+                if (op.tx != 0f || op.ty != 0f) {
+                    g.setAttribute("transform", "translate(${op.tx}, ${op.ty})")
                 }
+                parent.appendChild(g)
+                g
             }
-            is Outline.Rectangle -> {
-                val rect = document.createElementNS(SVG_NS, "rect")
-                rect.setAttribute("x", (outline.rect.left + currentTx).toString())
-                rect.setAttribute("y", (outline.rect.top + currentTy).toString())
-                rect.setAttribute("width", outline.rect.width.toString())
-                rect.setAttribute("height", outline.rect.height.toString())
-                clipPath.appendChild(rect)
+            is PendingSvgOp.Transform -> {
+                val g = document.createElementNS(SVG_NS, "g")
+                g.setAttribute("transform", op.transformCss)
+                parent.appendChild(g)
+                g
             }
-            is Outline.Generic -> {
-                val domPath = outline.path as? DomPath
-                if (domPath != null) {
-                    val path = document.createElementNS(SVG_NS, "path")
-                    path.setAttribute("d", domPath.toSvgPathData())
-                    if (currentTx != 0f || currentTy != 0f) {
-                        path.setAttribute("transform", "translate($currentTx, $currentTy)")
+            is PendingSvgOp.Clip -> {
+                val defs = getOrCreateDefs(svgRoot)
+                val clipId = "luta-clip-${++globalClipIdCounter}"
+                val clipPath = document.createElementNS(SVG_NS, "clipPath")
+                clipPath.setAttribute("id", clipId)
+                val tx = op.tx
+                val ty = op.ty
+
+                when (val outline = op.outline) {
+                    is Outline.Rounded -> {
+                        val rr = outline.roundRect
+                        val isUniform = rr.topLeftCornerRadius.x == rr.topRightCornerRadius.x &&
+                            rr.topLeftCornerRadius.x == rr.bottomRightCornerRadius.x &&
+                            rr.topLeftCornerRadius.x == rr.bottomLeftCornerRadius.x &&
+                            rr.topLeftCornerRadius.x == rr.topLeftCornerRadius.y
+                        if (isUniform) {
+                            val rect = document.createElementNS(SVG_NS, "rect")
+                            rect.setAttribute("x", (rr.left + tx).toString())
+                            rect.setAttribute("y", (rr.top + ty).toString())
+                            rect.setAttribute("width", rr.width.toString())
+                            rect.setAttribute("height", rr.height.toString())
+                            rect.setAttribute("rx", rr.topLeftCornerRadius.x.toString())
+                            rect.setAttribute("ry", rr.topLeftCornerRadius.y.toString())
+                            clipPath.appendChild(rect)
+                        } else {
+                            val domPath = (outline.roundRectPath as? DomPath) ?: DomPath().apply { addRoundRect(rr) }
+                            val path = document.createElementNS(SVG_NS, "path")
+                            path.setAttribute("d", domPath.toSvgPathData())
+                            if (tx != 0f || ty != 0f) {
+                                path.setAttribute("transform", "translate($tx, $ty)")
+                            }
+                            clipPath.appendChild(path)
+                        }
                     }
-                    clipPath.appendChild(path)
+                    is Outline.Rectangle -> {
+                        val rect = document.createElementNS(SVG_NS, "rect")
+                        rect.setAttribute("x", (outline.rect.left + tx).toString())
+                        rect.setAttribute("y", (outline.rect.top + ty).toString())
+                        rect.setAttribute("width", outline.rect.width.toString())
+                        rect.setAttribute("height", outline.rect.height.toString())
+                        clipPath.appendChild(rect)
+                    }
+                    is Outline.Generic -> {
+                        val domPath = outline.path as? DomPath
+                        if (domPath != null) {
+                            val path = document.createElementNS(SVG_NS, "path")
+                            path.setAttribute("d", domPath.toSvgPathData())
+                            if (tx != 0f || ty != 0f) {
+                                path.setAttribute("transform", "translate($tx, $ty)")
+                            }
+                            clipPath.appendChild(path)
+                        }
+                    }
+                    else -> {
+                        val rect = document.createElementNS(SVG_NS, "rect")
+                        rect.setAttribute("x", tx.toString())
+                        rect.setAttribute("y", ty.toString())
+                        rect.setAttribute("width", op.size.width.toString())
+                        rect.setAttribute("height", op.size.height.toString())
+                        clipPath.appendChild(rect)
+                    }
                 }
-            }
-            else -> {
-                val rect = document.createElementNS(SVG_NS, "rect")
-                rect.setAttribute("x", currentTx.toString())
-                rect.setAttribute("y", currentTy.toString())
-                rect.setAttribute("width", size.width.toString())
-                rect.setAttribute("height", size.height.toString())
-                clipPath.appendChild(rect)
+                defs.appendChild(clipPath)
+
+                val g = document.createElementNS(SVG_NS, "g")
+                g.setAttribute("clip-path", "url(#$clipId)")
+                parent.appendChild(g)
+                g
             }
         }
-        defs.appendChild(clipPath)
-
-        val g = document.createElementNS(SVG_NS, "g")
-        g.setAttribute("clip-path", "url(#$clipId)")
-        targetContainer().appendChild(g)
-        currentContainer = g
     }
 
     override fun clipRect(left: Float, top: Float, right: Float, bottom: Float, clipOp: ClipOp) {
@@ -271,10 +299,20 @@ class DomCanvas(
     }
 
     private fun targetContainer(): Element {
-        currentContainer?.let { return it }
-        svgBuffer?.let { return it }
-        val host = hostElement ?: return document.createElement("div")
-        return getOrCreateSvg(host)
+        val svgRoot = svgBuffer ?: getOrCreateSvg(hostElement ?: return document.createElement("div"))
+        var container: Element = svgRoot
+        for (i in 0 until pendingSvgOps.size) {
+            val op = pendingSvgOps[i]
+            val existing = op.materialized
+            if (existing != null) {
+                container = existing
+            } else {
+                val created = materializeSvgOp(svgRoot, container, op)
+                op.materialized = created
+                container = created
+            }
+        }
+        return container
     }
 
     private fun applyFullElementShaderGradient(host: HTMLElement, shaderGradient: String) {
@@ -478,7 +516,9 @@ class DomCanvas(
         if (paint.blendMode == BlendMode.Clear) {
             if (svgBuffer != null) {
                 svgBuffer.innerHTML = ""
-                currentContainer = null
+                for (i in 0 until pendingSvgOps.size) {
+                    pendingSvgOps[i].materialized = null
+                }
                 defsElement = null
             }
             return
@@ -515,7 +555,7 @@ class DomCanvas(
         } else {
             0.5f
         }
-        val isFullElement = (currentContainer == null && !isCheckbox && currentTx == 0f && currentTy == 0f && left <= maxInset && top <= maxInset && (hostW <= 0.0 || right >= (hostW - maxInset - 1.5).toFloat()) && (hostH <= 0.0 || bottom >= (hostH - maxInset - 1.5).toFloat()))
+        val isFullElement = (pendingSvgOps.isEmpty() && !isCheckbox && currentTx == 0f && currentTy == 0f && left <= maxInset && top <= maxInset && (hostW <= 0.0 || right >= (hostW - maxInset - 1.5).toFloat()) && (hostH <= 0.0 || bottom >= (hostH - maxInset - 1.5).toFloat()))
         val shaderGradient = paint.shader?.cssGradient
         if (shaderGradient != null) {
             if (isFullElement) {
@@ -611,7 +651,7 @@ class DomCanvas(
         } else {
             0.5f
         }
-        val isFullElement = (currentContainer == null && !isCheckbox && currentTx == 0f && currentTy == 0f && left <= maxInset && top <= maxInset && (hostW <= 0.0 || right >= (hostW - maxInset - 1.5).toFloat()) && (hostH <= 0.0 || bottom >= (hostH - maxInset - 1.5).toFloat()))
+        val isFullElement = (pendingSvgOps.isEmpty() && !isCheckbox && currentTx == 0f && currentTy == 0f && left <= maxInset && top <= maxInset && (hostW <= 0.0 || right >= (hostW - maxInset - 1.5).toFloat()) && (hostH <= 0.0 || bottom >= (hostH - maxInset - 1.5).toFloat()))
         val shaderGradient = paint.shader?.cssGradient
         if (shaderGradient != null) {
             if (isFullElement) {

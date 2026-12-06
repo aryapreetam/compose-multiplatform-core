@@ -46,11 +46,9 @@ private data class ActiveViewportEntry(
 
 private val activeContainerOwners = mutableMapOf<HTMLElement, ActiveViewportEntry>()
 
-@ExperimentalComposeUiApi
-fun ComposeViewport(
+private fun remountViewportFresh(
     viewportContainer: HTMLElement,
-    configure: ComposeViewportConfiguration.() -> Unit = {},
-    content: @Composable () -> Unit = { }
+    content: @Composable () -> Unit,
 ) {
     val existing = activeContainerOwners.remove(viewportContainer)
     val restoredState = existing?.owner?.saveState()
@@ -83,6 +81,31 @@ fun ComposeViewport(
     )
     activeContainerOwners[viewportContainer] = ActiveViewportEntry(owner, hostViewport)
     owner.setContent(content)
+}
+
+@ExperimentalComposeUiApi
+fun ComposeViewport(
+    viewportContainer: HTMLElement,
+    configure: ComposeViewportConfiguration.() -> Unit = {},
+    content: @Composable () -> Unit = { }
+) {
+    val existing = activeContainerOwners[viewportContainer]
+    if (existing != null && !existing.owner.isDisposed) {
+        // Tier-1 HMR: keep Composition + SlotTable alive to preserve plain `remember` and
+        // `rememberSaveable` state without tearing down the viewport DOM.
+        // Tier-2 fallback: if recomposition throws (e.g. edited user class prototype mismatch),
+        // fall back once to SaveableStateRegistry remount.
+        existing.owner.onHmrRecompositionFailure = {
+            remountViewportFresh(viewportContainer, content)
+        }
+        try {
+            existing.owner.updateContent(content)
+            return
+        } catch (_: Throwable) {
+            // Fall through cleanly to Tier-2 fresh remount preserving rememberSaveable
+        }
+    }
+    remountViewportFresh(viewportContainer, content)
 }
 
 internal fun InternalComposeViewport(

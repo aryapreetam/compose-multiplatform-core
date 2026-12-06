@@ -24,8 +24,11 @@ import androidx.compose.runtime.Composition
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MonotonicFrameClock
 import androidx.compose.runtime.Recomposer
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.runtime.retain.ForgetfulRetainedValuesStore
@@ -148,6 +151,8 @@ import org.w3c.dom.HTMLElement
 import org.w3c.dom.events.MouseEvent
 import org.w3c.dom.events.KeyboardEvent
 import androidx.compose.ui.input.key.toComposeEvent
+
+private val LocalLutaHmrGeneration = staticCompositionLocalOf { 0 }
 
 @OptIn(InternalComposeUiApi::class, ExperimentalComposeUiApi::class)
 internal class DomComposeOwner(
@@ -348,6 +353,8 @@ internal class DomComposeOwner(
         var layerInvalidated: Boolean = false,
         var hasOwnLayer: Boolean = false,
         var hasLayerTransform: Boolean = false,
+        var shadowOffsetX: Float = 0f,
+        var shadowOffsetY: Float = 0f,
         var lastLocalX: Int = Int.MIN_VALUE,
         var lastLocalY: Int = Int.MIN_VALUE,
         var lastWidth: Int = -1,
@@ -406,6 +413,14 @@ internal class DomComposeOwner(
 
     private val recomposer = Recomposer(coroutineContext)
     private val composition = Composition(DefaultUiApplier(root), recomposer)
+    private val rootContentState = mutableStateOf<@Composable () -> Unit>({})
+    private val hmrGeneration = mutableIntStateOf(0)
+    private var isContentMounted = false
+    private var isHmrUpdateActive = false
+    private var hasRecoveredCurrentHmrSwap = false
+    var isDisposed: Boolean = false
+        private set
+    var onHmrRecompositionFailure: (() -> Unit)? = null
     private var isLayoutPassScheduled = false
     private var isSyncingDom = false
     private var unregisterFontLoadedListener: (() -> Unit)? = null
@@ -739,14 +754,29 @@ internal class DomComposeOwner(
 
     fun setContent(content: @Composable () -> Unit) {
         GlobalSnapshotManager.ensureStarted()
+        rootContentState.value = content
+        isContentMounted = true
         coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            recomposer.runRecomposeAndApplyChanges()
+            try {
+                recomposer.runRecomposeAndApplyChanges()
+            } catch (t: Throwable) {
+                val fallback = onHmrRecompositionFailure
+                if (isHmrUpdateActive && !hasRecoveredCurrentHmrSwap && fallback != null) {
+                    hasRecoveredCurrentHmrSwap = true
+                    isHmrUpdateActive = false
+                    fallback()
+                } else {
+                    throw t
+                }
+            }
         }
         composition.setContent {
             ProvideCommonCompositionLocals(
                 owner = this,
                 uriHandler = DomUriHandler,
                 content = {
+                    val currentContent = rootContentState.value
+                    val currentGeneration = hmrGeneration.intValue
                     CompositionLocalProvider(
                         androidx.compose.ui.window.LocalActiveClipEventsTarget provides { rootContainer },
                         androidx.compose.ui.window.LocalDomRootContainer provides rootContainer,
@@ -756,11 +786,38 @@ internal class DomComposeOwner(
                         androidx.lifecycle.compose.LocalLifecycleOwner provides domLifecycleOwner,
                         LocalInternalViewModelStoreOwner provides domViewModelStoreOwner,
                         LocalInternalNavigationEventDispatcherOwner provides domNavigationEventDispatcherOwner,
-                        content = content
+                        LocalLutaHmrGeneration provides currentGeneration,
+                        content = currentContent
                     )
+                    SideEffect {
+                        isHmrUpdateActive = false
+                    }
                 }
             )
         }
+        requestLayoutPass()
+    }
+
+    /**
+     * Tier-1 in-place HMR update: atomically swaps the root composable lambda and increments
+     * [LocalLutaHmrGeneration] (a `staticCompositionLocalOf`). Changing a static CompositionLocal
+     * sets `composer.providersInvalid = true` across the subtree and child subcompositions so every
+     * composable—including zero-arg stateless wrappers whose `RecomposeScopeImpl` has no anchor—
+     * re-executes top-down with the freshly imported module while preserving all `remember` and
+     * `rememberSaveable` slots in place.
+     */
+    fun updateContent(content: @Composable () -> Unit) {
+        if (!isContentMounted || isDisposed) {
+            setContent(content)
+            return
+        }
+        isHmrUpdateActive = true
+        hasRecoveredCurrentHmrSwap = false
+        Snapshot.withMutableSnapshot {
+            rootContentState.value = content
+            hmrGeneration.intValue += 1
+        }
+        Snapshot.sendApplyNotifications()
         requestLayoutPass()
     }
 
@@ -1155,12 +1212,19 @@ internal class DomComposeOwner(
         val inheritedDrawDirty = ancestorLayerInvalidated && !state.hasOwnLayer
         val needsDraw = !state.initialized || state.drawDirty || ownLayerInvalidated || inheritedDrawDirty ||
             sizeChanged || becameVisible || reparented ||
-            (offsetChanged && (state.hasLayerTransform || shadowDomMap.containsKey(node)))
+            (offsetChanged && state.hasLayerTransform)
 
         if (offsetChanged || needsDraw) {
             hostEl.style.transform = "translate3d(${localOffset.x}px, ${localOffset.y}px, 0px)"
             state.lastLocalX = localOffset.x
             state.lastLocalY = localOffset.y
+            if (offsetChanged && !needsDraw) {
+                shadowDomMap[node]?.let { shadowDiv ->
+                    val sx = localOffset.x.toFloat() + state.shadowOffsetX
+                    val sy = localOffset.y.toFloat() + state.shadowOffsetY
+                    shadowDiv.style.transform = "translate3d(${sx}px, ${sy}px, 0px)"
+                }
+            }
         }
         if (sizeChanged || !state.initialized) {
             hostEl.style.width = "${nodeW}px"
@@ -1487,7 +1551,18 @@ internal class DomComposeOwner(
             return parts.joinToString(" ")
         }
 
-        fun markLayerDirty() {
+        // Only mark the layer's own LayoutNode dirty when CSS-inherited layer visual properties
+        // (alpha, scale, rotation, translation, clip, shadow, filter) change; HTML DOM children
+        // inherit those compositor properties natively without subtree redraw or SVG teardown.
+        fun markSelfDrawDirty() {
+            ownerNode?.let { node ->
+                nodeStateMap[node]?.drawDirty = true
+            }
+        }
+
+        // Imperative layer invalidation (e.g. a layerless child DrawModifierNode calling
+        // invalidateDraw()) only needs to mark this layer's immediate non-layer subtree.
+        fun markLayerSubtreeDirty() {
             ownerNode?.let { node ->
                 nodeStateMap[node]?.let {
                     it.drawDirty = true
@@ -1549,9 +1624,11 @@ internal class DomComposeOwner(
                 currentAlpha = scope.alpha
                 currentShape = scope.shape
                 currentRenderEffect = nextRenderEffect
-                markLayerDirty()
-                if (changed && !isSyncingDom) {
-                    requestLayoutPass()
+                if (changed) {
+                    markSelfDrawDirty()
+                    if (!isSyncingDom) {
+                        requestLayoutPass()
+                    }
                 }
             }
 
@@ -1560,14 +1637,17 @@ internal class DomComposeOwner(
             override fun move(position: IntOffset) {
                 if (layerPosition != position) {
                     layerPosition = position
-                    invalidate()
+                    markSelfDrawDirty()
+                    if (!isSyncingDom) {
+                        requestLayoutPass()
+                    }
                 }
             }
 
             override fun resize(size: IntSize) {
                 if (layerSize != size) {
                     layerSize = size
-                    markLayerDirty()
+                    markSelfDrawDirty()
                 }
             }
 
@@ -1668,6 +1748,10 @@ internal class DomComposeOwner(
                             if (shadowDiv.style.display == "none") shadowDiv.style.display = ""
                             val sx = currentDrawingLocalOffset.x.toFloat() + tx + layerTranslationX
                             val sy = currentDrawingLocalOffset.y.toFloat() + ty + layerTranslationY
+                            nodeStateMap[drawingNode]?.let { st ->
+                                st.shadowOffsetX = tx + layerTranslationX
+                                st.shadowOffsetY = ty + layerTranslationY
+                            }
                             shadowDiv.style.setProperty("transform-origin", "${layerPivotX * 100f}% ${layerPivotY * 100f}%")
                             val shadowTransform = StringBuilder("translate3d(${sx}px, ${sy}px, 0px)")
                             if (layerRotationZ != 0f) shadowTransform.append(" rotate(${layerRotationZ}deg)")
@@ -1720,9 +1804,10 @@ internal class DomComposeOwner(
 
             override fun updateDisplayList() {}
             override fun invalidate() {
-                markLayerDirty()
-                invalidateParentLayer()
-                requestLayoutPass()
+                markLayerSubtreeDirty()
+                if (!isSyncingDom) {
+                    requestLayoutPass()
+                }
             }
             override fun destroy() {}
 
@@ -1976,6 +2061,9 @@ internal class DomComposeOwner(
         Offset(localPosition.x + windowOffset.x, localPosition.y + windowOffset.y)
 
     fun dispose() {
+        if (isDisposed) return
+        isDisposed = true
+        onHmrRecompositionFailure = null
         domLifecycleOwner.registry.currentState = Lifecycle.State.DESTROYED
         domNavigationEventDispatcherOwner.navigationEventDispatcher.dispose()
         domViewModelStoreOwner.viewModelStore.clear()
