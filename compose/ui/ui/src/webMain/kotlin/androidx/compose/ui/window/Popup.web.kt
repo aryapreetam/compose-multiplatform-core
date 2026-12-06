@@ -326,7 +326,7 @@ actual fun Popup(
                 uriHandler = DomUriHandler,
                 content = {
                     CompositionLocalProvider(
-                        LocalActiveClipEventsTarget provides { null },
+                        LocalActiveClipEventsTarget provides { overlayDiv },
                         LocalDomRootContainer provides rootContainer,
                         androidx.compose.ui.platform.LocalPlatformWindowInsets provides androidx.compose.ui.platform.EmptyPlatformWindowInsets,
                         LocalSystemTheme provides currentSystemTheme,

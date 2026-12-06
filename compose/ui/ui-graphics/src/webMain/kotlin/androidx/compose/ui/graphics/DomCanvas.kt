@@ -49,12 +49,26 @@ data class XorDstOverCircle(
     val colorCss: String
 )
 
+data class DomTextPaintStyle(
+    val colorCss: String?,
+    val fontFamily: String,
+    val fontSizePx: Float,
+    val fontWeight: String,
+    val fontStyle: String,
+    val lineHeightPx: Float,
+    val letterSpacingCss: String,
+    val textAlignCss: String
+)
+
 class DomCanvas(
     val hostElement: HTMLElement? = null,
     val svgBuffer: Element? = null,
 ) : Canvas {
     override val drawsChildren: Boolean get() = false
     val nativeCanvas: NativeCanvas = org.jetbrains.skia.Canvas(this)
+    var suppressEditableText: Boolean = false
+    var suppressEditableShapes: Boolean = false
+    var capturedEditableTextStyle: DomTextPaintStyle? = null
 
     private data class XorCircleRecord(val cx: Float, val cy: Float, val radius: Float)
     private val xorCircles = mutableListOf<XorCircleRecord>()
@@ -448,6 +462,7 @@ class DomCanvas(
 
     override fun drawLine(p1: Offset, p2: Offset, paint: Paint) {
         if (!hasTarget()) return
+        if (suppressEditableText) return
         if (paint.blendMode == BlendMode.Clear) return
         val line = document.createElementNS(SVG_NS, "line")
         line.setAttribute("x1", (p1.x + currentTx).toString())
@@ -473,6 +488,7 @@ class DomCanvas(
         }
         val host = hostElement
         if (host == null) {
+            if (suppressEditableShapes) return
             val w = right - left
             val h = bottom - top
             if (w <= 0f || h <= 0f) return
@@ -520,6 +536,7 @@ class DomCanvas(
             return
         }
         if (!isFullElement) {
+            if (suppressEditableShapes) return
             val w = right - left
             val h = bottom - top
             if (w <= 0f || h <= 0f) return
@@ -565,6 +582,7 @@ class DomCanvas(
         }
         val host = hostElement
         if (host == null) {
+            if (suppressEditableShapes) return
             val w = right - left
             val h = bottom - top
             if (w <= 0f || h <= 0f) return
@@ -599,7 +617,7 @@ class DomCanvas(
             if (isFullElement) {
                 applyFullElementShaderGradient(host, shaderGradient)
                 host.style.borderRadius = "${radiusX}px"
-                host.style.setProperty("overflow", "hidden")
+                host.style.setProperty("overflow", "clip")
             } else {
                 val gradDiv = (document.createElement("div") as HTMLElement).also {
                     it.setAttribute("data-luta-gradient", "true")
@@ -617,6 +635,7 @@ class DomCanvas(
             return
         }
         if (!isFullElement) {
+            if (suppressEditableShapes) return
             val w = right - left
             val h = bottom - top
             if (w <= 0f || h <= 0f) return
@@ -647,7 +666,7 @@ class DomCanvas(
             }
         }
         host.style.borderRadius = "${radiusX}px"
-        host.style.setProperty("overflow", "hidden")
+        host.style.setProperty("overflow", "clip")
     }
 
     override fun drawOval(left: Float, top: Float, right: Float, bottom: Float, paint: Paint) {
@@ -789,6 +808,7 @@ class DomCanvas(
 
     override fun drawPath(path: Path, paint: Paint) {
         if (!hasTarget()) return
+        if (suppressEditableShapes) return
         if (paint.blendMode == BlendMode.Clear) return
         if (paint.shader == null && paint.color != Color.Unspecified && paint.style != PaintingStyle.Stroke && paint.color.alpha <= 0.001f) {
             return

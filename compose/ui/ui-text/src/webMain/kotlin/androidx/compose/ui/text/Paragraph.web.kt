@@ -24,6 +24,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Canvas
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.DomCanvas
+import androidx.compose.ui.graphics.DomTextPaintStyle
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
@@ -106,7 +107,8 @@ actual sealed interface Paragraph {
 }
 
 internal object DomTextMeasurer {
-    private const val DEFAULT_FONT_FAMILY = "Roboto, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+    private val DEFAULT_FONT_FAMILY: String
+        get() = androidx.compose.ui.text.font.DomFontRegistry.DEFAULT_FALLBACK_FONT_FAMILY
 
     private var probeElement: HTMLElement? = null
     private val singleLineWidthCache = mutableMapOf<String, Float>()
@@ -399,6 +401,37 @@ class DomParagraph(
         val domCanvas = canvas as? DomCanvas ?: return
         val host = domCanvas.hostElement ?: return
 
+        val cssAlign = when (style.textAlign) {
+            TextAlign.Center -> "center"
+            TextAlign.End, TextAlign.Right -> "right"
+            TextAlign.Justify -> "justify"
+            else -> "left"
+        }
+        val cssFontFamily = DomTextMeasurer.cssFontFamily(style.fontFamily, style.fontWeight, style.fontStyle)
+        val cssFontWeight = DomTextMeasurer.cssFontWeight(style.fontWeight)
+        val cssFontStyle = DomTextMeasurer.cssFontStyle(style.fontStyle)
+        val cssLetterSpacing = DomTextMeasurer.resolvedLetterSpacingCss(style)
+        val resolvedColor = when {
+            color.isSpecified -> color
+            style.color.isSpecified -> style.color
+            else -> Color.Unspecified
+        }
+        val resolvedColorCss = if (resolvedColor.isSpecified) resolvedColor.toCssRgba() else null
+
+        if (domCanvas.suppressEditableText) {
+            domCanvas.capturedEditableTextStyle = DomTextPaintStyle(
+                colorCss = resolvedColorCss,
+                fontFamily = cssFontFamily,
+                fontSizePx = fontSizePx,
+                fontWeight = cssFontWeight,
+                fontStyle = cssFontStyle,
+                lineHeightPx = lineHeightPx,
+                letterSpacingCss = cssLetterSpacing,
+                textAlignCss = cssAlign,
+            )
+            return
+        }
+
         val staleSpan = host.querySelector(":scope > span[data-luta-text][data-luta-text-stale='true']") as? HTMLSpanElement
         val span = staleSpan?.also {
             it.removeAttribute("data-luta-text-stale")
@@ -407,9 +440,6 @@ class DomParagraph(
             it.style.position = "absolute"
             it.style.display = "block"
             it.style.boxSizing = "border-box"
-            it.style.setProperty("pointer-events", "none")
-            it.style.setProperty("user-select", "none")
-            it.style.setProperty("-webkit-user-select", "none")
             host.appendChild(it)
         }
 
@@ -435,20 +465,14 @@ class DomParagraph(
         }
         span.style.width = "${ceil(boxWidth)}px"
 
-        val cssAlign = when (style.textAlign) {
-            TextAlign.Center -> "center"
-            TextAlign.End, TextAlign.Right -> "right"
-            TextAlign.Justify -> "justify"
-            else -> "left"
-        }
         span.style.textAlign = cssAlign
 
-        span.style.fontFamily = DomTextMeasurer.cssFontFamily(style.fontFamily, style.fontWeight, style.fontStyle)
+        span.style.fontFamily = cssFontFamily
         span.style.fontSize = "${fontSizePx}px"
-        span.style.fontWeight = DomTextMeasurer.cssFontWeight(style.fontWeight)
-        span.style.fontStyle = DomTextMeasurer.cssFontStyle(style.fontStyle)
+        span.style.fontWeight = cssFontWeight
+        span.style.fontStyle = cssFontStyle
         span.style.lineHeight = "${lineHeightPx}px"
-        span.style.letterSpacing = DomTextMeasurer.resolvedLetterSpacingCss(style)
+        span.style.letterSpacing = cssLetterSpacing
 
         val singleLine = maxLines == 1 || (lineCount == 1 && !text.contains('\n'))
         span.style.setProperty("white-space", if (singleLine) "pre" else "pre-wrap")
@@ -463,13 +487,8 @@ class DomParagraph(
             span.style.setProperty("text-overflow", "clip")
         }
 
-        val resolvedColor = when {
-            color.isSpecified -> color
-            style.color.isSpecified -> style.color
-            else -> Color.Unspecified
-        }
-        if (resolvedColor.isSpecified) {
-            span.style.color = resolvedColor.toCssRgba()
+        if (resolvedColorCss != null) {
+            span.style.color = resolvedColorCss
         }
 
         val deco = textDecoration ?: style.textDecoration
@@ -480,7 +499,11 @@ class DomParagraph(
         span.style.setProperty("text-decoration", decoCss)
 
         val effectiveShadow = shadow ?: style.shadow
-        if (effectiveShadow != null) {
+        if (
+            effectiveShadow != null &&
+            effectiveShadow != Shadow.None &&
+            (effectiveShadow.blurRadius > 0f || effectiveShadow.offset != Offset.Zero)
+        ) {
             span.style.setProperty(
                 "text-shadow",
                 "${effectiveShadow.offset.x}px ${effectiveShadow.offset.y}px ${effectiveShadow.blurRadius}px ${effectiveShadow.color.toCssRgba()}"

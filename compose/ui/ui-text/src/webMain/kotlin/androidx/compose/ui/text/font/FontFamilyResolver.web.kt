@@ -31,6 +31,9 @@ import kotlinx.coroutines.suspendCancellableCoroutine
  * awaits `face.load()` in [awaitRegisterFont], and invalidates text measurement caches on load.
  */
 object DomFontRegistry {
+    const val DEFAULT_FALLBACK_FONT_FAMILY: String =
+        "Roboto, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+
     private val BASE64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray()
 
     private val settledFaces = mutableSetOf<String>()

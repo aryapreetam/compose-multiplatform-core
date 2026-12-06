@@ -63,7 +63,7 @@ internal object DomPointerBridge {
 
         ensureRippleStyles()
         if (element.style.borderRadius.isNotEmpty() && element.style.borderRadius != "0px") {
-            element.style.setProperty("overflow", "hidden")
+            element.style.setProperty("overflow", "clip")
         }
 
         val rect = element.getBoundingClientRect()

@@ -110,7 +110,8 @@ private val codeMap = mapOf(
     "ArrowLeft" to Key.DirectionLeft, "ArrowUp" to Key.DirectionUp,
     "ArrowRight" to Key.DirectionRight, "ArrowDown" to Key.DirectionDown,
     "a" to Key.A, "A" to Key.A, "c" to Key.C, "C" to Key.C,
-    "v" to Key.V, "V" to Key.V, "x" to Key.X, "X" to Key.X, "z" to Key.Z, "Z" to Key.Z
+    "v" to Key.V, "V" to Key.V, "x" to Key.X, "X" to Key.X,
+    "y" to Key.Y, "Y" to Key.Y, "z" to Key.Z, "Z" to Key.Z
 )
 
 private fun KeyboardEvent.toKey(): Key {

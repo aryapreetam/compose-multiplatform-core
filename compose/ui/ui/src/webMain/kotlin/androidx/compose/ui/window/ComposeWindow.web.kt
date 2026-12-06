@@ -73,7 +73,7 @@ fun ComposeViewport(
             el.style.width = "100%"
             el.style.height = "100%"
         }
-        el.style.setProperty("overflow", "hidden")
+        el.style.setProperty("overflow", "clip")
         viewportContainer.appendChild(el)
     }
 

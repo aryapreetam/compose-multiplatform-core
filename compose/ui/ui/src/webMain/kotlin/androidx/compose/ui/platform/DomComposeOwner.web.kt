@@ -25,6 +25,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MonotonicFrameClock
 import androidx.compose.runtime.Recomposer
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.runtime.retain.ForgetfulRetainedValuesStore
@@ -94,6 +95,7 @@ import androidx.compose.ui.node.OwnedLayer
 import androidx.compose.ui.node.Owner
 import androidx.compose.ui.node.OwnerSnapshotObserver
 import androidx.compose.ui.node.RootForTest
+import androidx.compose.ui.node.requireLayoutNode
 import androidx.compose.ui.semantics.EmptySemanticsModifier
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -117,7 +119,9 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.createFontFamilyResolver
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextInputService
+import kotlin.math.abs
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
@@ -135,6 +139,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import androidx.compose.ui.SessionMutex
@@ -173,19 +178,37 @@ internal class DomComposeOwner(
         override fun requestInputMode(inputMode: InputMode): Boolean = true
     }
 
+    override val clipboard: Clipboard = createPlatformClipboard()
+
     @Suppress("DEPRECATION")
     override val clipboardManager: ClipboardManager = object : ClipboardManager {
-        override fun getText(): AnnotatedString? = null
-        override fun setText(annotatedString: AnnotatedString) {}
-        override fun hasText(): Boolean = false
-        override fun getClip(): ClipEntry? = null
-        override fun setClip(clipEntry: ClipEntry?) {}
-    }
+        private var cachedPlainText: AnnotatedString? = null
 
-    override val clipboard: Clipboard = object : Clipboard {
-        override suspend fun getClipEntry(): ClipEntry? = null
-        override suspend fun setClipEntry(clipEntry: ClipEntry?) {}
-        override val nativeClipboard: NativeClipboard get() = error("No native clipboard")
+        override fun getText(): AnnotatedString? = cachedPlainText
+
+        override fun setText(annotatedString: AnnotatedString) {
+            cachedPlainText = annotatedString
+            coroutineScope.launch {
+                try {
+                    clipboard.setClipEntry(ClipEntry.withPlainText(annotatedString.text))
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        override fun hasText(): Boolean = !cachedPlainText?.text.isNullOrEmpty()
+
+        override fun getClip(): ClipEntry? =
+            cachedPlainText?.let { ClipEntry.withPlainText(it.text) }
+
+        override fun setClip(clipEntry: ClipEntry?) {
+            coroutineScope.launch {
+                try {
+                    clipboard.setClipEntry(clipEntry)
+                } catch (_: Throwable) {
+                }
+            }
+        }
     }
 
     override val accessibilityManager: AccessibilityManager = object : AccessibilityManager {
@@ -210,10 +233,19 @@ internal class DomComposeOwner(
     override val autofill: Autofill? = null
     override val autofillManager: AutofillManager? = null
 
-    private val domTextInputService = DomTextInputService(rootContainer) {
-        Snapshot.sendApplyNotifications()
-        requestLayoutPass()
-    }
+    private var activeEditableRootNode: LayoutNode? = null
+    private var activeInnerEditableNode: LayoutNode? = null
+    private var activeCapturedEditableTextStyle: androidx.compose.ui.graphics.DomTextPaintStyle? = null
+
+    private val domTextInputService = DomTextInputService(
+        rootContainer = rootContainer,
+        onStateCommitted = {
+            Snapshot.sendApplyNotifications()
+            requestLayoutPass()
+        },
+        onForwardKeyEvent = { ke -> dispatchComposeKeyEvent(ke) },
+        onNativeBlur = { clearFocusFromNativeBlur() },
+    )
     @Suppress("DEPRECATION")
     override val textInputService: TextInputService = TextInputService(domTextInputService)
 
@@ -384,10 +416,15 @@ internal class DomComposeOwner(
     }
 
     private var onResizeListener: ((org.w3c.dom.events.Event) -> Unit)? = null
+    private var onWindowFocusListener: ((org.w3c.dom.events.Event) -> Unit)? = null
+    private var onWindowBlurListener: ((org.w3c.dom.events.Event) -> Unit)? = null
     private var onKeyListener: ((org.w3c.dom.events.Event) -> Unit)? = null
+    private var onCopyCaptureListener: ((org.w3c.dom.events.Event) -> Unit)? = null
     private var onPointerDownListener: ((org.w3c.dom.events.Event) -> Unit)? = null
+    private var onMouseDownListener: ((org.w3c.dom.events.Event) -> Unit)? = null
     private var onPointerMoveListener: ((org.w3c.dom.events.Event) -> Unit)? = null
     private var onPointerUpListener: ((org.w3c.dom.events.Event) -> Unit)? = null
+    private var onPointerCancelListener: ((org.w3c.dom.events.Event) -> Unit)? = null
     private var onWheelListener: ((org.w3c.dom.events.Event) -> Unit)? = null
     private var darkModeMediaQuery: org.w3c.dom.MediaQueryList? = null
     private var onDarkModeChangeListener: ((org.w3c.dom.events.Event) -> Unit)? = null
@@ -407,8 +444,6 @@ internal class DomComposeOwner(
                 rootContainer.style.position = "relative"
             }
             rootContainer.style.setProperty("overflow", "clip")
-            rootContainer.style.setProperty("user-select", "none")
-            rootContainer.style.setProperty("-webkit-user-select", "none")
         }
 
         syncWindowInfoSize()
@@ -419,6 +454,25 @@ internal class DomComposeOwner(
         }
         onResizeListener = onResize
         window.addEventListener("resize", onResize)
+
+        val onWinFocus: (org.w3c.dom.events.Event) -> Unit = {
+            if (!windowInfoImpl.isWindowFocused) {
+                windowInfoImpl.isWindowFocused = true
+                Snapshot.sendApplyNotifications()
+                requestLayoutPass()
+            }
+        }
+        val onWinBlur: (org.w3c.dom.events.Event) -> Unit = {
+            if (windowInfoImpl.isWindowFocused) {
+                windowInfoImpl.isWindowFocused = false
+                Snapshot.sendApplyNotifications()
+                requestLayoutPass()
+            }
+        }
+        onWindowFocusListener = onWinFocus
+        onWindowBlurListener = onWinBlur
+        window.addEventListener("focus", onWinFocus)
+        window.addEventListener("blur", onWinBlur)
 
         setupSystemThemeObserver()
         setupPointerEvents()
@@ -468,27 +522,50 @@ internal class DomComposeOwner(
         }
     }
 
+    private fun clearFocusFromNativeBlur() {
+        val activeFocus = focusOwner.activeFocusTargetNode
+        val currentFocusedRoot = if (activeFocus != null && activeFocus.node.isAttached) {
+            activeFocus.requireLayoutNode()
+        } else null
+        // Clear Compose focus only if it still points at the editable root whose native <input>
+        // blurred; if a pointer tap or Tab already moved focus to another Compose target whose
+        // async textInputSession coroutine hasn't started yet, preserve the new focus target.
+        if (currentFocusedRoot != null && currentFocusedRoot === activeEditableRootNode) {
+            focusOwner.clearFocus(force = false)
+            Snapshot.sendApplyNotifications()
+            drainEndApplyChangesListeners()
+            requestLayoutPass()
+        }
+    }
+
+    private fun dispatchComposeKeyEvent(ke: KeyboardEvent): Boolean {
+        return try {
+            drainEndApplyChangesListeners()
+            val composeEvent = ke.toComposeEvent()
+            val consumed = focusOwner.dispatchKeyEvent(composeEvent)
+            Snapshot.sendApplyNotifications()
+            drainEndApplyChangesListeners()
+            requestLayoutPass()
+            consumed
+        } catch (_: Throwable) {
+            // Prevent unattached virtual key nodes from interrupting the runtime
+            false
+        }
+    }
+
     private fun setupKeyboardEvents() {
         val onKey: (org.w3c.dom.events.Event) -> Unit = { e ->
             val ke = e as? KeyboardEvent
-            if (ke != null && !domTextInputService.isComposing) {
-                val activeEl = document.activeElement
-                val activeTag = activeEl?.tagName?.lowercase()
-                val isExternalTextInput = (activeTag == "input" || activeTag == "textarea") &&
-                    !domTextInputService.isImeElement(activeEl)
-                if (!isExternalTextInput) {
-                    try {
-                        drainEndApplyChangesListeners()
-                        val composeEvent = ke.toComposeEvent()
-                        val consumed = focusOwner.dispatchKeyEvent(composeEvent)
-                        if (consumed) {
-                            ke.preventDefault()
-                        }
-                        Snapshot.sendApplyNotifications()
-                        drainEndApplyChangesListeners()
-                        requestLayoutPass()
-                    } catch (t: Throwable) {
-                        // Prevent unattached virtual key nodes from interrupting the runtime
+            if (
+                ke != null &&
+                !ke.defaultPrevented &&
+                !domTextInputService.isComposing &&
+                !isImeComposingKey(ke)
+            ) {
+                val activeTag = document.activeElement?.tagName?.lowercase()
+                if (activeTag != "input" && activeTag != "textarea") {
+                    if (dispatchComposeKeyEvent(ke)) {
+                        ke.preventDefault()
                     }
                 }
             }
@@ -496,6 +573,13 @@ internal class DomComposeOwner(
         onKeyListener = onKey
         window.addEventListener("keydown", onKey)
         window.addEventListener("keyup", onKey)
+        val onCopyCapture: (org.w3c.dom.events.Event) -> Unit = { e ->
+            if (hasStaticDomTextSelection(rootContainer)) {
+                e.stopPropagation()
+            }
+        }
+        onCopyCaptureListener = onCopyCapture
+        rootContainer.addEventListener("copy", onCopyCapture, true)
     }
 
     private fun setupPointerEvents() {
@@ -537,18 +621,54 @@ internal class DomComposeOwner(
         }
 
         val pDown: (org.w3c.dom.events.Event) -> Unit = { e ->
-            isPointerDown = true
-            sendPointer(e as MouseEvent, PointerEventType.Press)
+            val targetEl = e.target as? org.w3c.dom.Element
+            if (!domTextInputService.isImeElement(targetEl)) {
+                if (targetEl?.closest("span[data-luta-text]") == null && hasStaticDomTextSelection(rootContainer)) {
+                    clearStaticDomTextSelection()
+                }
+                isPointerDown = true
+                domTextInputService.setComposePointerSequenceActive(true)
+                sendPointer(e as MouseEvent, PointerEventType.Press)
+            }
         }
         val pMove: (org.w3c.dom.events.Event) -> Unit = { e ->
             val me = e as? MouseEvent
-            if (me != null) sendPointer(me, PointerEventType.Move)
+            if (me != null && (isPointerDown || !domTextInputService.isImeElement(e.target as? org.w3c.dom.Element))) {
+                sendPointer(me, PointerEventType.Move)
+            }
         }
         val pUp: (org.w3c.dom.events.Event) -> Unit = { e ->
             if (isPointerDown) {
                 isPointerDown = false
                 lastPointerUpTimestamp = window.performance.now()
                 sendPointer(e as MouseEvent, PointerEventType.Release)
+                domTextInputService.setComposePointerSequenceActive(false)
+                domTextInputService.restoreFocusIfActiveOrPending(false)
+            }
+        }
+        val pCancel: (org.w3c.dom.events.Event) -> Unit = {
+            if (isPointerDown) {
+                isPointerDown = false
+                domTextInputService.setComposePointerSequenceActive(false)
+                domTextInputService.restoreFocusIfActiveOrPending(false)
+            }
+        }
+        val onMouseDown: (org.w3c.dom.events.Event) -> Unit = { e ->
+            if (domTextInputService.hasActiveElement()) {
+                val targetEl = e.target as? org.w3c.dom.Element
+                val activeRootEl = activeEditableRootNode?.let { nodeDomMap[it] }
+                val isInsideActiveTextbox = activeRootEl != null && targetEl != null && activeRootEl.contains(targetEl)
+                val clickableInside = targetEl?.closest("button, [data-luta-clickable='true']")
+                val isSeparateClickable = clickableInside != null &&
+                    clickableInside !== activeRootEl &&
+                    (activeRootEl == null || activeRootEl.contains(clickableInside))
+                if (
+                    !domTextInputService.isImeElement(targetEl) &&
+                    isInsideActiveTextbox &&
+                    !isSeparateClickable
+                ) {
+                    e.preventDefault()
+                }
             }
         }
         val pWheel: (org.w3c.dom.events.Event) -> Unit = { e ->
@@ -603,13 +723,17 @@ internal class DomComposeOwner(
         }
 
         onPointerDownListener = pDown
+        onMouseDownListener = onMouseDown
         onPointerMoveListener = pMove
         onPointerUpListener = pUp
+        onPointerCancelListener = pCancel
         onWheelListener = pWheel
 
         rootContainer.addEventListener("pointerdown", pDown)
+        rootContainer.addEventListener("mousedown", onMouseDown)
         window.addEventListener("pointermove", pMove)
         window.addEventListener("pointerup", pUp)
+        window.addEventListener("pointercancel", pCancel)
         addNonPassiveWheelListener(rootContainer, pWheel)
     }
 
@@ -624,7 +748,7 @@ internal class DomComposeOwner(
                 uriHandler = DomUriHandler,
                 content = {
                     CompositionLocalProvider(
-                        androidx.compose.ui.window.LocalActiveClipEventsTarget provides { null },
+                        androidx.compose.ui.window.LocalActiveClipEventsTarget provides { rootContainer },
                         androidx.compose.ui.window.LocalDomRootContainer provides rootContainer,
                         LocalPlatformWindowInsets provides EmptyPlatformWindowInsets,
                         LocalSystemTheme provides systemThemeState.value,
@@ -668,10 +792,15 @@ internal class DomComposeOwner(
         }
         measureAndLayoutDelegate.measureAndLayout()
         measureAndLayoutDelegate.dispatchOnPositionedCallbacks()
+        val imeFocusedBeforeSync = domTextInputService.isImeElement(document.activeElement)
         isSyncingDom = true
+        domTextInputService.setDomSyncing(true)
         try {
+            refreshActiveEditableTarget(activeInputMethodRequest)
             syncNodeTreeToDom(rootNode)
+            domTextInputService.restoreFocusIfActiveOrPending(imeFocusedBeforeSync)
         } finally {
+            domTextInputService.setDomSyncing(false)
             isSyncingDom = false
         }
 
@@ -683,10 +812,15 @@ internal class DomComposeOwner(
     override fun measureAndLayout(layoutNode: LayoutNode, constraints: Constraints) {
         measureAndLayoutDelegate.measureAndLayout(layoutNode, constraints)
         measureAndLayoutDelegate.dispatchOnPositionedCallbacks()
+        val imeFocusedBeforeSync = domTextInputService.isImeElement(document.activeElement)
         isSyncingDom = true
+        domTextInputService.setDomSyncing(true)
         try {
+            refreshActiveEditableTarget(activeInputMethodRequest)
             syncNodeTreeToDom(layoutNode)
+            domTextInputService.restoreFocusIfActiveOrPending(imeFocusedBeforeSync)
         } finally {
+            domTextInputService.setDomSyncing(false)
             isSyncingDom = false
         }
     }
@@ -695,7 +829,11 @@ internal class DomComposeOwner(
         measureAndLayoutDelegate.forceMeasureTheSubtree(layoutNode, affectsLookahead)
     }
 
-    private fun syncNodeTreeToDom(node: LayoutNode, ancestorLayerInvalidated: Boolean = false): Boolean {
+    private fun syncNodeTreeToDom(
+        node: LayoutNode,
+        ancestorLayerInvalidated: Boolean = false,
+        insideActiveEditable: Boolean = false,
+    ): Boolean {
         val state = nodeStateMap.getOrPut(node) { NodeDomState() }
         if (!node.isAttached || !node.isPlaced) {
             if (!state.lastHidden) {
@@ -824,6 +962,12 @@ internal class DomComposeOwner(
                 element.setAttribute("data-testid", testTag)
             } else {
                 element.removeAttribute("data-testid")
+            }
+
+            if (isButton || isSlider || isClickable) {
+                element.setAttribute("data-luta-clickable", "true")
+            } else {
+                element.removeAttribute("data-luta-clickable")
             }
 
             // Full W3C ARIA semantics projection from Compose SemanticsConfiguration
@@ -1034,6 +1178,11 @@ internal class DomComposeOwner(
             hostEl.style.setProperty("pointer-events", "auto")
         }
 
+        val isEditableSubtreeRoot = node === activeInnerEditableNode &&
+            activeInputMethodRequest != null &&
+            domTextInputService.hasActiveElement()
+        val isPlainTextNode = node.semanticsConfiguration?.contains(SemanticsProperties.Text) == true
+        val isInEditableSubtree = !isPlainTextNode && (insideActiveEditable || isEditableSubtreeRoot)
         var redrewSelf = false
         var xorCirclesForNode: List<androidx.compose.ui.graphics.XorDstOverCircle>? = null
 
@@ -1089,6 +1238,8 @@ internal class DomComposeOwner(
 
             try {
                 val domCanvas = DomCanvas(hostEl)
+                domCanvas.suppressEditableText = isInEditableSubtree
+                domCanvas.suppressEditableShapes = isInEditableSubtree && node !== activeEditableRootNode
                 val outerPos = node.outerCoordinator.position
                 domCanvas.translate(-outerPos.x.toFloat(), -outerPos.y.toFloat())
                 snapshotObserver.observeReads(node, onCommitAffectingDraw) {
@@ -1096,6 +1247,9 @@ internal class DomComposeOwner(
                 }
                 if (domCanvas.xorDstOverCircles.isNotEmpty()) {
                     xorCirclesForNode = domCanvas.xorDstOverCircles.toList()
+                }
+                if (isInEditableSubtree && domCanvas.capturedEditableTextStyle != null) {
+                    activeCapturedEditableTextStyle = domCanvas.capturedEditableTextStyle
                 }
             } catch (t: Throwable) {
                 // Draw will catch up once layout pass finalizes
@@ -1151,7 +1305,7 @@ internal class DomComposeOwner(
         val zChildren = node.zSortedChildren
         for (i in 0 until zChildren.size) {
             val child = zChildren[i]
-            if (syncNodeTreeToDom(child, childInheritInvalidation)) {
+            if (syncNodeTreeToDom(child, childInheritInvalidation, isInEditableSubtree)) {
                 anyDescendantRedrew = true
             }
             if (child.isAttached && child.isPlaced) {
@@ -1161,6 +1315,20 @@ internal class DomComposeOwner(
                 nodeDomMap[child]?.let { childEl ->
                     if (childEl.parentElement == hostEl) placeAfterCursor(childEl)
                 }
+            }
+        }
+
+        if (isEditableSubtreeRoot) {
+            val req = activeInputMethodRequest
+            if (req != null) {
+                domTextInputService.updateHostAndRect(
+                    hostElement = hostEl,
+                    fieldRect = resolveEditableRect(req),
+                    isPassword = isEditablePassword(req, activeEditableRootNode),
+                    textStyle = req.textLayoutResult()?.layoutInput?.style,
+                    density = density,
+                    capturedStyle = activeCapturedEditableTextStyle,
+                )
             }
         }
 
@@ -1256,6 +1424,12 @@ internal class DomComposeOwner(
         val el = nodeDomMap.remove(node)
         (node.interopViewFactoryHolder as? DomWebInteropViewHolder<*>)?.wrapperElement?.remove()
         el?.remove()
+        if (node === activeEditableRootNode) {
+            activeEditableRootNode = null
+        }
+        if (node === activeInnerEditableNode) {
+            activeInnerEditableNode = null
+        }
         shadowDomMap.remove(node)?.remove()
         nodeStateMap.remove(node)
     }
@@ -1524,7 +1698,7 @@ internal class DomComposeOwner(
                         if (!isDecoupledLayer) {
                             val preserveOuterRadius = currentDrawingHasOuterClip && currentOutline !is Outline.Rounded
                             currentDrawingHasOuterClip = true
-                            host.style.setProperty("overflow", "hidden")
+                            host.style.setProperty("overflow", "clip")
                             if (!preserveOuterRadius) {
                                 host.style.borderRadius = radiusCss
                             }
@@ -1611,6 +1785,115 @@ internal class DomComposeOwner(
         measureAndLayoutDelegate.registerOnLayoutCompletedListener(listener)
     }
 
+    private fun Rect?.takeIfValid(): Rect? =
+        if (this != null && width > 0f && height > 0f) this else null
+
+    private fun resolveEditableRect(request: PlatformTextInputMethodRequest): Rect? =
+        request.textClippingRectInRoot().takeIfValid()
+            ?: request.textFieldRectInRoot().takeIfValid()
+            ?: request.focusedRectInRoot().takeIfValid()
+
+    private fun LayoutNode.hasPlainTextSemanticsOrDescendant(): Boolean {
+        if (!isAttached || !isPlaced) return false
+        if (semanticsConfiguration?.contains(SemanticsProperties.Text) == true) return true
+        val children = zSortedChildren
+        for (i in 0 until children.size) {
+            if (children[i].hasPlainTextSemanticsOrDescendant()) return true
+        }
+        return false
+    }
+
+    private fun isEditablePassword(
+        request: PlatformTextInputMethodRequest,
+        rootNode: LayoutNode?,
+    ): Boolean {
+        val kt = request.imeOptions.keyboardType
+        if (kt == KeyboardType.Password || kt == KeyboardType.NumberPassword) return true
+        return rootNode?.semanticsConfiguration?.contains(SemanticsProperties.Password) == true
+    }
+
+    private fun markSubtreeDrawDirty(node: LayoutNode?) {
+        if (node == null) return
+        nodeStateMap[node]?.drawDirty = true
+        val children = node.children
+        for (i in 0 until children.size) {
+            markSubtreeDrawDirty(children[i])
+        }
+    }
+
+    private fun setActiveEditableNodes(nextRoot: LayoutNode?, nextInner: LayoutNode?) {
+        val prevInner = activeInnerEditableNode
+        if (prevInner !== nextInner) {
+            markSubtreeDrawDirty(prevInner)
+            markSubtreeDrawDirty(nextInner)
+            activeCapturedEditableTextStyle = null
+            if (!isSyncingDom) {
+                requestLayoutPass()
+            }
+        }
+        activeEditableRootNode = nextRoot
+        activeInnerEditableNode = nextInner
+    }
+
+    private fun refreshActiveEditableTarget(request: PlatformTextInputMethodRequest?): LayoutNode? {
+        if (request == null) {
+            setActiveEditableNodes(null, null)
+            return null
+        }
+        val focusNode = focusOwner.activeFocusTargetNode
+        val focusedRoot = if (focusNode != null && focusNode.node.isAttached) {
+            focusNode.requireLayoutNode()
+        } else null
+
+        if (focusedRoot == null || !focusedRoot.isAttached || !focusedRoot.isPlaced) {
+            setActiveEditableNodes(null, null)
+            return null
+        }
+
+        val clipRect = resolveEditableRect(request)
+        var bestNode: LayoutNode? = null
+        var bestHasDraw = false
+        var bestScore = Float.MAX_VALUE
+        if (clipRect != null) {
+            fun walk(candidate: LayoutNode) {
+                if (!candidate.isAttached || !candidate.isPlaced) return
+                if (!candidate.hasPlainTextSemanticsOrDescendant()) {
+                    val pos = candidate.outerCoordinator.positionInRoot()
+                    val diff = abs(pos.x - clipRect.left) +
+                        abs(pos.y - clipRect.top) +
+                        abs(candidate.width.toFloat() - clipRect.width) +
+                        abs(candidate.height.toFloat() - clipRect.height)
+                    if (diff <= 8f) {
+                        val candidateHasDraw = candidate !== focusedRoot && candidate.nodes.has(Nodes.Draw)
+                        // Pinpoint the outermost non-root Draw node matching clipRect (e.g.
+                        // CoreTextField SimpleLayout or BasicTextField TextFieldCoreModifier) so
+                        // sibling placeholder mount/unmount never shifts the host node mid-typing.
+                        val beatsCurrent = when {
+                            bestNode == null -> true
+                            candidateHasDraw && !bestHasDraw -> true
+                            !candidateHasDraw && bestHasDraw -> false
+                            bestNode === focusedRoot && candidate !== focusedRoot && diff <= bestScore + 0.5f -> true
+                            else -> diff < bestScore - 0.5f
+                        }
+                        if (beatsCurrent) {
+                            bestScore = diff
+                            bestNode = candidate
+                            bestHasDraw = candidateHasDraw
+                        }
+                    }
+                }
+                val children = candidate.zSortedChildren
+                for (i in 0 until children.size) {
+                    walk(children[i])
+                }
+            }
+            walk(focusedRoot)
+        }
+        val resolvedInner = bestNode ?: if (!focusedRoot.hasPlainTextSemanticsOrDescendant()) focusedRoot else null
+        setActiveEditableNodes(focusedRoot, resolvedInner)
+        return resolvedInner
+    }
+
     private val textInputSessionMutex = SessionMutex<TextInputSession>()
     internal var activeInputMethodRequest: PlatformTextInputMethodRequest? = null
 
@@ -1625,14 +1908,52 @@ internal class DomComposeOwner(
             ) {
                 try {
                     activeInputMethodRequest = request
-                    domTextInputService.onExternalEditCommand = request.onEditCommand
-                    domTextInputService.focusIme()
-                    awaitCancellation()
+                    val innerNode = refreshActiveEditableTarget(request)
+                    val initialHost = innerNode?.let { nodeDomMap[it] }
+                    val initialRect = resolveEditableRect(request)
+                    domTextInputService.startExternalSession(
+                        value = request.value(),
+                        imeOptions = request.imeOptions,
+                        isPassword = isEditablePassword(request, activeEditableRootNode),
+                        hostElement = initialHost,
+                        fieldRect = initialRect,
+                        textStyle = request.textLayoutResult()?.layoutInput?.style,
+                        density = density,
+                        onEditCommand = request.onEditCommand,
+                        onImeAction = request.onImeAction,
+                    )
+                    coroutineScope {
+                        launch {
+                            snapshotFlow { request.value() }.collect { newValue ->
+                                domTextInputService.updateState(null, newValue)
+                            }
+                        }
+                        launch {
+                            snapshotFlow {
+                                Triple(
+                                    request.textClippingRectInRoot(),
+                                    request.textFieldRectInRoot(),
+                                    request.focusedRectInRoot(),
+                                )
+                            }.collect {
+                                val updatedInner = refreshActiveEditableTarget(request)
+                                val updatedHost = updatedInner?.let { nodeDomMap[it] }
+                                domTextInputService.updateHostAndRect(
+                                    hostElement = updatedHost,
+                                    fieldRect = resolveEditableRect(request),
+                                    isPassword = isEditablePassword(request, activeEditableRootNode),
+                                    textStyle = request.textLayoutResult()?.layoutInput?.style,
+                                    density = density,
+                                )
+                            }
+                        }
+                        awaitCancellation()
+                    }
                 } finally {
                     if (activeInputMethodRequest === request) {
                         activeInputMethodRequest = null
-                        domTextInputService.onExternalEditCommand = null
-                        domTextInputService.blurIme()
+                        domTextInputService.clearExternalSession()
+                        setActiveEditableNodes(null, null)
                     }
                 }
             }
@@ -1666,13 +1987,18 @@ internal class DomComposeOwner(
         recomposer.cancel()
         coroutineJob.cancel()
         onResizeListener?.let { window.removeEventListener("resize", it) }
+        onWindowFocusListener?.let { window.removeEventListener("focus", it) }
+        onWindowBlurListener?.let { window.removeEventListener("blur", it) }
         onKeyListener?.let {
             window.removeEventListener("keydown", it)
             window.removeEventListener("keyup", it)
         }
+        onCopyCaptureListener?.let { rootContainer.removeEventListener("copy", it, true) }
         onPointerDownListener?.let { rootContainer.removeEventListener("pointerdown", it) }
+        onMouseDownListener?.let { rootContainer.removeEventListener("mousedown", it) }
         onPointerMoveListener?.let { window.removeEventListener("pointermove", it) }
         onPointerUpListener?.let { window.removeEventListener("pointerup", it) }
+        onPointerCancelListener?.let { window.removeEventListener("pointercancel", it) }
         onWheelListener?.let { rootContainer.removeEventListener("wheel", it) }
         onDarkModeChangeListener?.let { darkModeMediaQuery?.removeEventListener("change", it) }
         shadowDomMap.values.forEach { it.remove() }
@@ -1693,6 +2019,13 @@ private fun ensureBaseDomStyles() {
     val style = document.createElement("style")
     style.setAttribute("data-luta-base-reset", "true")
     style.textContent = """
+        div[data-luta-node],
+        button[data-luta-node],
+        [data-luta-clickable="true"],
+        [role="textbox"] {
+            user-select: none;
+            -webkit-user-select: none;
+        }
         button[data-luta-node] {
             appearance: none;
             -webkit-appearance: none;
@@ -1703,6 +2036,32 @@ private fun ensureBaseDomStyles() {
             font: inherit;
             color: inherit;
             text-align: inherit;
+        }
+        span[data-luta-text] {
+            pointer-events: auto;
+            user-select: text;
+            -webkit-user-select: text;
+            cursor: text;
+        }
+        [data-luta-clickable="true"] span[data-luta-text],
+        [role="textbox"] span[data-luta-text] {
+            user-select: none;
+            -webkit-user-select: none;
+            pointer-events: none;
+            cursor: inherit;
+        }
+        [data-luta-ime="true"] {
+            appearance: none;
+            -webkit-appearance: none;
+            background: transparent;
+            border: none;
+            outline: none;
+            padding: 0;
+            margin: 0;
+            pointer-events: auto;
+            user-select: text;
+            -webkit-user-select: text;
+            cursor: text;
         }
     """.trimIndent()
     head.appendChild(style)
@@ -1742,10 +2101,62 @@ internal object DomFrameClock : MonotonicFrameClock {
 }
 
 internal object DomUriHandler : UriHandler {
+    private val allowedSchemes = setOf("https", "http", "mailto", "tel")
+
     override fun openUri(uri: String) {
-        window.open(uri, "_blank")
+        val trimmed = uri.trim()
+        if (trimmed.isEmpty()) return
+        val normalized = buildString(trimmed.length) {
+            for (ch in trimmed) {
+                if (ch > ' ') append(ch)
+            }
+        }
+        if (normalized.isEmpty() || normalized.startsWith("//")) return
+        var endOfPrefix = normalized.length
+        for (i in normalized.indices) {
+            val ch = normalized[i]
+            if (ch == '/' || ch == '?' || ch == '#') {
+                endOfPrefix = i
+                break
+            }
+        }
+        val colonIdx = normalized.indexOf(':')
+        if (colonIdx in 0 until endOfPrefix) {
+            val scheme = normalized.substring(0, colonIdx).lowercase()
+            if (scheme !in allowedSchemes) return
+        }
+        window.open(trimmed, "_blank", "noopener,noreferrer")
     }
 }
+
+@Suppress("OPT_IN_USAGE")
+private fun isImeComposingKey(ke: KeyboardEvent): Boolean =
+    js("Boolean(ke.isComposing || ke.keyCode === 229 || ke.key === 'Process')")
+
+@Suppress("OPT_IN_USAGE")
+private fun clearStaticDomTextSelection(): Unit =
+    js(
+        """(function() {
+        var sel = window.getSelection();
+        if (sel && !sel.isCollapsed) {
+            sel.removeAllRanges();
+        }
+    })()"""
+    )
+
+@Suppress("OPT_IN_USAGE")
+private fun hasStaticDomTextSelection(rootContainer: HTMLElement): Boolean =
+    js(
+        """(function() {
+        var sel = window.getSelection();
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !sel.toString()) return false;
+        var anchor = sel.anchorNode;
+        if (!anchor) return false;
+        var el = anchor.nodeType === 1 ? anchor : anchor.parentElement;
+        if (!el || !rootContainer.contains(el)) return false;
+        return !el.closest('[data-luta-ime="true"], [role="textbox"]');
+    })()"""
+    )
 
 private object IdentityPositionCalculator : PositionCalculator {
     override fun screenToLocal(positionOnScreen: Offset): Offset = positionOnScreen
