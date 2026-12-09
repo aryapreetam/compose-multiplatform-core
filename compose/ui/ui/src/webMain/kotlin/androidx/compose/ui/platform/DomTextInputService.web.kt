@@ -72,6 +72,8 @@ internal class DomTextInputService(
         var textStyle: TextStyle? = null,
         var density: Density? = null,
         var capturedStyle: DomTextPaintStyle? = null,
+        var autocompleteToken: String? = null,
+        var fieldName: String? = null,
         var needsInitialFocus: Boolean = true,
         var hasAppliedInitialSelection: Boolean = false,
         val undoStack: MutableList<String> = mutableListOf(value.text),
@@ -88,6 +90,7 @@ internal class DomTextInputService(
     private var nextSessionId: Int = 1
     private var session: ActiveSession? = null
     private var imeElement: HTMLElement? = null
+    private var imeMountWrapper: HTMLElement? = null
     private var composition: CompositionState? = null
     private var lastSyncedDomText: String = ""
     private var domMutationEpoch: Int = 0
@@ -112,7 +115,7 @@ internal class DomTextInputService(
         element != null && element === imeElement
 
     fun hasActiveElement(): Boolean =
-        imeElement != null && imeElement?.parentElement != null
+        imeElement != null && (imeMountWrapper ?: imeElement)?.parentElement != null
 
     fun startExternalSession(
         value: TextFieldValue,
@@ -122,6 +125,8 @@ internal class DomTextInputService(
         fieldRect: Rect?,
         textStyle: TextStyle?,
         density: Density?,
+        autocompleteToken: String? = null,
+        fieldName: String? = null,
         onEditCommand: (List<EditCommand>) -> Unit,
         onImeAction: ((ImeAction) -> Unit)?,
     ) {
@@ -138,6 +143,8 @@ internal class DomTextInputService(
                 fieldRect = fieldRect,
                 textStyle = textStyle,
                 density = density,
+                autocompleteToken = autocompleteToken,
+                fieldName = fieldName,
             )
         )
     }
@@ -149,6 +156,8 @@ internal class DomTextInputService(
         textStyle: TextStyle?,
         density: Density?,
         capturedStyle: DomTextPaintStyle? = session?.capturedStyle,
+        autocompleteToken: String? = session?.autocompleteToken,
+        fieldName: String? = session?.fieldName,
     ) {
         val active = session ?: return
         if (hostElement != null) active.hostElement = hostElement
@@ -156,6 +165,8 @@ internal class DomTextInputService(
         if (textStyle != null) active.textStyle = textStyle
         if (density != null) active.density = density
         if (capturedStyle != null) active.capturedStyle = capturedStyle
+        active.autocompleteToken = autocompleteToken
+        active.fieldName = fieldName
 
         val effectivePassword = isPassword || isPasswordKeyboard(active.imeOptions.keyboardType)
         val wantInput = active.imeOptions.singleLine || effectivePassword
@@ -196,6 +207,20 @@ internal class DomTextInputService(
         imeElement?.blur()
     }
 
+    fun commitActiveForm() {
+        val active = session ?: return
+        val el = imeElement ?: return
+        val form = imeMountWrapper?.takeIf { it !== el }
+        if (form != null) {
+            dispatchFormSubmit(form)
+        } else {
+            val action = active.imeOptions.imeAction
+            if (action != ImeAction.None && action != ImeAction.Default && action != ImeAction.Unspecified) {
+                active.onImeAction?.invoke(action)
+            }
+        }
+    }
+
     fun setDomSyncing(syncing: Boolean) {
         isDomSyncing = syncing
     }
@@ -229,7 +254,7 @@ internal class DomTextInputService(
             if (
                 !isComposePointerActive &&
                 active.hostElement != null &&
-                el.parentElement === active.hostElement &&
+                (imeMountWrapper ?: el).parentElement === active.hostElement &&
                 document.activeElement === el
             ) {
                 active.needsInitialFocus = false
@@ -393,17 +418,51 @@ internal class DomTextInputService(
         }
 
         applyInputAttributes(el, active)
+        imeElement = el
+        imeMountWrapper = if (wantInput) {
+            (document.createElement("form") as HTMLElement).apply {
+                setAttribute("data-luta-form", "true")
+                setAttribute("novalidate", "novalidate")
+                style.position = "absolute"
+                style.boxSizing = "border-box"
+                style.margin = "0px"
+                style.padding = "0px"
+                style.border = "none"
+                style.background = "transparent"
+                style.setProperty("pointer-events", "none")
+                style.setProperty("z-index", "2")
+                addEventListener("submit", { e ->
+                    e.preventDefault()
+                    val activeSession = session ?: return@addEventListener
+                    val action = activeSession.imeOptions.imeAction
+                    if (action != ImeAction.None && action != ImeAction.Default && action != ImeAction.Unspecified) {
+                        activeSession.onImeAction?.invoke(action)
+                    }
+                })
+                el.style.left = "0px"
+                el.style.top = "0px"
+                el.style.width = "100%"
+                el.style.height = "100%"
+                appendChild(el)
+            }
+        } else {
+            el
+        }
         applyHostAndGeometry(el, active)
         applyTextVisualStyles(el, active)
-        imeElement = el
         syncFromCompose(active)
         return el
     }
 
     private fun disposeImeElement() {
         val old = imeElement
+        val oldWrapper = imeMountWrapper
         imeElement = null
-        old?.remove()
+        imeMountWrapper = null
+        oldWrapper?.remove()
+        if (old != null && old !== oldWrapper) {
+            old.remove()
+        }
     }
 
     private fun attachElementListeners(el: HTMLElement) {
@@ -453,13 +512,18 @@ internal class DomTextInputService(
             }
             val active = session ?: return@addEventListener
             if (ke.key == "Enter" && active.imeOptions.singleLine) {
+                ke.preventDefault()
                 val action = active.imeOptions.imeAction
                 if (action != ImeAction.None && action != ImeAction.Default && action != ImeAction.Unspecified) {
-                    active.onImeAction?.invoke(action)
+                    val form = imeMountWrapper?.takeIf { it !== el }
+                    if (form != null) {
+                        dispatchFormSubmit(form)
+                    } else {
+                        active.onImeAction?.invoke(action)
+                    }
                 } else {
                     onForwardKeyEvent?.invoke(ke)
                 }
-                ke.preventDefault()
                 return@addEventListener
             }
             if (ke.key == "Tab" || ke.key == "Escape") {
@@ -674,20 +738,39 @@ internal class DomTextInputService(
         } else {
             el.removeAttribute("enterkeyhint")
         }
+        val effectiveAutocomplete = active.autocompleteToken?.takeIf { it.isNotBlank() } ?: when {
+            active.isPassword -> "current-password"
+            active.imeOptions.keyboardType == KeyboardType.Email -> "email"
+            active.imeOptions.keyboardType == KeyboardType.Phone -> "tel"
+            active.imeOptions.keyboardType == KeyboardType.Uri -> "url"
+            else -> ""
+        }
+        if (effectiveAutocomplete.isNotEmpty()) {
+            el.setAttribute("autocomplete", effectiveAutocomplete)
+        } else {
+            el.removeAttribute("autocomplete")
+        }
+        val effectiveName = active.fieldName?.takeIf { it.isNotBlank() } ?: effectiveAutocomplete
+        if (effectiveName.isNotEmpty()) {
+            el.setAttribute("name", effectiveName)
+        } else {
+            el.removeAttribute("name")
+        }
         // Match Compose/Skia and prevent false-positive spellcheck underlines on non-English scripts.
         disableSpellcheck(el)
     }
 
     private fun applyHostAndGeometry(el: HTMLElement, active: ActiveSession) {
+        val wrapper = imeMountWrapper ?: el
         val nextHost = active.hostElement ?: rootContainer
         val wasFocused = document.activeElement === el
-        if (el.parentElement !== nextHost) {
+        if (wrapper.parentElement !== nextHost) {
             val savedStart = readSelectionStart(el)
             val savedEnd = readSelectionEnd(el)
             val savedDir = readSelectionDirection(el)
             isReparentingIme = true
             try {
-                nextHost.appendChild(el)
+                nextHost.appendChild(wrapper)
                 if ((wasFocused || active.needsInitialFocus) && pendingBlurSessionId == null) {
                     focusWithoutScroll(el)
                     if (wasFocused && active.hasAppliedInitialSelection) {
@@ -715,24 +798,30 @@ internal class DomTextInputService(
         val rect = active.fieldRect
         val isRelativeToHost = nextHost !== rootContainer
         if (isRelativeToHost) {
-            el.style.left = "0px"
-            el.style.top = "0px"
+            wrapper.style.left = "0px"
+            wrapper.style.top = "0px"
             val hostW = nextHost.style.width.removeSuffix("px").toFloatOrNull()?.takeIf { it > 0f }
             val hostH = nextHost.style.height.removeSuffix("px").toFloatOrNull()?.takeIf { it > 0f }
             val w = (hostW ?: rect?.width?.takeIf { it > 0f })?.coerceAtLeast(24f)
             val h = (hostH ?: rect?.height?.takeIf { it > 0f })?.coerceAtLeast(16f)
-            el.style.width = if (w != null) "${w}px" else "100%"
-            el.style.height = if (h != null) "${h}px" else "100%"
+            wrapper.style.width = if (w != null) "${w}px" else "100%"
+            wrapper.style.height = if (h != null) "${h}px" else "100%"
         } else if (rect != null && rect.width > 0f && rect.height > 0f) {
-            el.style.left = "${rect.left}px"
-            el.style.top = "${rect.top}px"
-            el.style.width = "${rect.width.coerceAtLeast(24f)}px"
-            el.style.height = "${rect.height.coerceAtLeast(16f)}px"
+            wrapper.style.left = "${rect.left}px"
+            wrapper.style.top = "${rect.top}px"
+            wrapper.style.width = "${rect.width.coerceAtLeast(24f)}px"
+            wrapper.style.height = "${rect.height.coerceAtLeast(16f)}px"
         } else {
+            wrapper.style.left = "0px"
+            wrapper.style.top = "0px"
+            wrapper.style.width = "120px"
+            wrapper.style.height = "24px"
+        }
+        if (wrapper !== el) {
             el.style.left = "0px"
             el.style.top = "0px"
-            el.style.width = "120px"
-            el.style.height = "24px"
+            el.style.width = "100%"
+            el.style.height = "100%"
         }
     }
 
@@ -1130,6 +1219,17 @@ private fun readSelectionEnd(el: HTMLElement): Int =
 @Suppress("OPT_IN_USAGE")
 private fun readSelectionDirection(el: HTMLElement): String =
     js("String(el.selectionDirection || 'none')")
+
+@Suppress("OPT_IN_USAGE")
+private fun dispatchFormSubmit(form: HTMLElement): Unit = js(
+    """(function() {
+        if (typeof form.requestSubmit === 'function') {
+            form.requestSubmit();
+        } else {
+            form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        }
+    })()"""
+)
 
 @Suppress("OPT_IN_USAGE")
 private fun setDomSelectionRange(el: HTMLElement, start: Int, end: Int, direction: String): Unit =

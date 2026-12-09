@@ -67,3 +67,51 @@ private value class PlatformContentType(val type: Long) : ContentType {
         return PlatformContentType(type or other.type)
     }
 }
+
+private val CONTENT_TYPE_TO_AUTOCOMPLETE = arrayOf(
+    (1L shl 4) to "new-password",
+    (1L shl 1) to "current-password",
+    (1L shl 3) to "username",
+    (1L shl 0) to "username",
+    (1L shl 35) to "one-time-code",
+    (1L shl 2) to "email",
+    (1L shl 19) to "name",
+    (1L shl 20) to "given-name",
+    (1L shl 21) to "family-name",
+    (1L shl 22) to "additional-name",
+    (1L shl 23) to "additional-name",
+    (1L shl 24) to "honorific-prefix",
+    (1L shl 25) to "honorific-suffix",
+    (1L shl 26) to "tel",
+    (1L shl 27) to "tel",
+    (1L shl 28) to "tel-country-code",
+    (1L shl 29) to "tel-national",
+    (1L shl 5) to "street-address",
+    (1L shl 16) to "street-address",
+    (1L shl 17) to "address-line2",
+    (1L shl 15) to "address-level2",
+    (1L shl 14) to "address-level1",
+    (1L shl 13) to "country-name",
+    (1L shl 6) to "postal-code",
+    (1L shl 18) to "postal-code",
+    (1L shl 7) to "cc-number",
+    (1L shl 8) to "cc-csc",
+    (1L shl 9) to "cc-exp",
+    (1L shl 10) to "cc-exp-month",
+    (1L shl 11) to "cc-exp-year",
+    (1L shl 31) to "bday",
+    (1L shl 32) to "bday-day",
+    (1L shl 33) to "bday-month",
+    (1L shl 34) to "bday-year",
+    (1L shl 30) to "sex",
+)
+
+internal fun ContentType.toHtmlAutocompleteToken(): String? {
+    val mask = (this as? PlatformContentType)?.type ?: return null
+    for (entry in CONTENT_TYPE_TO_AUTOCOMPLETE) {
+        if ((mask and entry.first) != 0L) {
+            return entry.second
+        }
+    }
+    return null
+}

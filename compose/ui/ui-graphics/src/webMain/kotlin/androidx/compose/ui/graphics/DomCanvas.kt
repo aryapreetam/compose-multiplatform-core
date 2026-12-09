@@ -69,6 +69,7 @@ class DomCanvas(
     var suppressEditableText: Boolean = false
     var suppressEditableShapes: Boolean = false
     var capturedEditableTextStyle: DomTextPaintStyle? = null
+    var appliedBorderWidthPx: Float = 0f
 
     private data class XorCircleRecord(val cx: Float, val cy: Float, val radius: Float)
     private val xorCircles = mutableListOf<XorCircleRecord>()
@@ -600,6 +601,7 @@ class DomCanvas(
             if (paint.style == PaintingStyle.Stroke) {
                 val strokeW = if (paint.strokeWidth > 0f) paint.strokeWidth else 1f
                 host.style.border = "${strokeW}px solid ${paint.color.toCssRgba()}"
+                appliedBorderWidthPx = strokeW
             } else {
                 applyFullElementSolidFill(host, paint.color)
             }
@@ -701,6 +703,7 @@ class DomCanvas(
             if (paint.style == PaintingStyle.Stroke) {
                 val strokeW = if (paint.strokeWidth > 0f) paint.strokeWidth else 1f
                 host.style.border = "${strokeW}px solid ${paint.color.toCssRgba()}"
+                appliedBorderWidthPx = strokeW
             } else {
                 applyFullElementSolidFill(host, paint.color)
             }

@@ -45,6 +45,7 @@ import androidx.compose.ui.layout.RootMeasurePolicy
 import androidx.compose.ui.autofill.Autofill
 import androidx.compose.ui.autofill.AutofillManager
 import androidx.compose.ui.autofill.AutofillTree
+import androidx.compose.ui.autofill.toHtmlAutocompleteToken
 import androidx.compose.ui.draganddrop.DragAndDropManager
 import androidx.compose.ui.draganddrop.DragAndDropNode
 import androidx.compose.ui.draganddrop.DragAndDropTarget
@@ -236,7 +237,15 @@ internal class DomComposeOwner(
     override val autofillTree: AutofillTree = AutofillTree()
     @Suppress("DEPRECATION")
     override val autofill: Autofill? = null
-    override val autofillManager: AutofillManager? = null
+    override val autofillManager: AutofillManager = object : AutofillManager() {
+        override fun commit() {
+            domTextInputService.commitActiveForm()
+        }
+
+        override fun cancel() {
+            domTextInputService.blurIme()
+        }
+    }
 
     private var activeEditableRootNode: LayoutNode? = null
     private var activeInnerEditableNode: LayoutNode? = null
@@ -366,8 +375,13 @@ internal class DomComposeOwner(
         var isCheckbox: Boolean = false,
         var isRadioButton: Boolean = false,
         var isSwitch: Boolean = false,
+        var lastBorderWidthPx: Float = 0f,
+        var lastLayoutPlan: ContainerLayoutPlan? = null,
+        var lastFlowStyle: ChildFlowStyle? = null,
         var lastXorCircles: List<androidx.compose.ui.graphics.XorDstOverCircle>? = null,
     )
+
+    private var currentDrawingUsesFlowPosition: Boolean = false
 
     private val nodeStateMap = mutableMapOf<LayoutNode, NodeDomState>()
     private val shadowDomMap = mutableMapOf<LayoutNode, HTMLElement>()
@@ -382,6 +396,59 @@ internal class DomComposeOwner(
     private var currentDrawingHasOuterClip: Boolean = false
     private var currentDrawingHasLayerTransform: Boolean = false
     private var currentDrawingAccumAlpha: Float = 1f
+
+    private fun applyContainerLayoutPlan(
+        hostEl: HTMLElement,
+        state: NodeDomState,
+        plan: ContainerLayoutPlan,
+    ) {
+        if (plan == state.lastLayoutPlan) return
+        state.lastLayoutPlan = plan
+        // Clear all flex and grid properties before writing the next mode so removing longhands
+        // (e.g. align-items) never strips values set via shorthands (e.g. place-items).
+        hostEl.style.removeProperty("flex-direction")
+        hostEl.style.removeProperty("flex-wrap")
+        hostEl.style.removeProperty("justify-content")
+        hostEl.style.removeProperty("align-items")
+        hostEl.style.removeProperty("justify-items")
+        hostEl.style.removeProperty("gap")
+        hostEl.style.removeProperty("grid-template-columns")
+        hostEl.style.removeProperty("grid-template-rows")
+        hostEl.style.removeProperty("place-items")
+
+        when (plan.mode) {
+            DomLayoutMode.FLEX_ROW, DomLayoutMode.FLEX_COLUMN -> {
+                hostEl.style.display = "flex"
+                hostEl.style.setProperty("flex-direction", plan.flexDirection)
+                hostEl.style.setProperty("flex-wrap", "nowrap")
+                hostEl.style.setProperty("justify-content", plan.justifyContent)
+                hostEl.style.setProperty("align-items", plan.alignItems)
+                hostEl.style.setProperty("gap", "${plan.gapPx}px")
+                hostEl.style.padding = "${plan.padTopPx}px ${plan.padRightPx}px ${plan.padBottomPx}px ${plan.padLeftPx}px"
+                hostEl.setAttribute(
+                    "data-luta-layout",
+                    if (plan.mode == DomLayoutMode.FLEX_ROW) "flex-row" else "flex-column",
+                )
+            }
+            DomLayoutMode.GRID_OVERLAY -> {
+                hostEl.style.display = "grid"
+                hostEl.style.setProperty("grid-template-columns", "minmax(0, 1fr)")
+                hostEl.style.setProperty("grid-template-rows", "minmax(0, 1fr)")
+                if (plan.placeItemsCss.isNotEmpty()) {
+                    hostEl.style.setProperty("place-items", plan.placeItemsCss)
+                }
+                hostEl.style.padding = "${plan.padTopPx}px ${plan.padRightPx}px ${plan.padBottomPx}px ${plan.padLeftPx}px"
+                hostEl.setAttribute("data-luta-layout", "grid")
+            }
+            DomLayoutMode.ABSOLUTE -> {
+                if (!state.lastHidden) {
+                    hostEl.style.display = ""
+                }
+                hostEl.style.padding = "0px"
+                hostEl.removeAttribute("data-luta-layout")
+            }
+        }
+    }
 
     private fun computeLayoutOffsetRelativeToParentOuter(node: LayoutNode): IntOffset {
         val parent = node.parent ?: return node.outerCoordinator.position
@@ -874,7 +941,8 @@ internal class DomComposeOwner(
         domTextInputService.setDomSyncing(true)
         try {
             refreshActiveEditableTarget(activeInputMethodRequest)
-            syncNodeTreeToDom(layoutNode)
+            val rootFlow = if (layoutNode === root) null else nodeStateMap[layoutNode]?.lastFlowStyle
+            syncNodeTreeToDom(layoutNode, flowStyle = rootFlow)
             domTextInputService.restoreFocusIfActiveOrPending(imeFocusedBeforeSync)
         } finally {
             domTextInputService.setDomSyncing(false)
@@ -890,6 +958,7 @@ internal class DomComposeOwner(
         node: LayoutNode,
         ancestorLayerInvalidated: Boolean = false,
         insideActiveEditable: Boolean = false,
+        flowStyle: ChildFlowStyle? = null,
     ): Boolean {
         val state = nodeStateMap.getOrPut(node) { NodeDomState() }
         if (!node.isAttached || !node.isPlaced) {
@@ -1194,6 +1263,7 @@ internal class DomComposeOwner(
             hostEl.style.display = ""
             shadowDomMap[node]?.style?.display = ""
             state.lastHidden = false
+            state.lastLayoutPlan = null
         }
 
         val localOffset = if (targetContainer === rootContainer || p == null) {
@@ -1207,6 +1277,7 @@ internal class DomComposeOwner(
         val nodeH = node.height
         val offsetChanged = localOffset.x != state.lastLocalX || localOffset.y != state.lastLocalY
         val sizeChanged = nodeW != state.lastWidth || nodeH != state.lastHeight
+        val usesFlow = flowStyle != null && flowStyle.useFlowPosition
 
         val ownLayerInvalidated = state.layerInvalidated
         val inheritedDrawDirty = ancestorLayerInvalidated && !state.hasOwnLayer
@@ -1214,15 +1285,56 @@ internal class DomComposeOwner(
             sizeChanged || becameVisible || reparented ||
             (offsetChanged && state.hasLayerTransform)
 
-        if (offsetChanged || needsDraw) {
-            hostEl.style.transform = "translate3d(${localOffset.x}px, ${localOffset.y}px, 0px)"
-            state.lastLocalX = localOffset.x
-            state.lastLocalY = localOffset.y
-            if (offsetChanged && !needsDraw) {
-                shadowDomMap[node]?.let { shadowDiv ->
-                    val sx = localOffset.x.toFloat() + state.shadowOffsetX
-                    val sy = localOffset.y.toFloat() + state.shadowOffsetY
-                    shadowDiv.style.transform = "translate3d(${sx}px, ${sy}px, 0px)"
+        if (usesFlow) {
+            val activeFlow = flowStyle!!
+            if (activeFlow != state.lastFlowStyle || !state.initialized || becameVisible) {
+                hostEl.style.position = "relative"
+                hostEl.style.left = ""
+                hostEl.style.top = ""
+                hostEl.style.transform = ""
+                hostEl.style.setProperty("flex-shrink", "0")
+                hostEl.style.setProperty("margin-left", if (activeFlow.marginLeftPx > 0) "${activeFlow.marginLeftPx}px" else "")
+                hostEl.style.setProperty("margin-top", if (activeFlow.marginTopPx > 0) "${activeFlow.marginTopPx}px" else "")
+                hostEl.style.setProperty("align-self", activeFlow.alignSelf)
+                hostEl.style.setProperty("justify-self", activeFlow.justifySelf)
+                hostEl.style.setProperty("grid-area", activeFlow.gridArea)
+                state.lastFlowStyle = activeFlow
+            }
+            if (offsetChanged) {
+                state.lastLocalX = localOffset.x
+                state.lastLocalY = localOffset.y
+                if (!needsDraw) {
+                    shadowDomMap[node]?.let { shadowDiv ->
+                        val sx = localOffset.x.toFloat() + state.shadowOffsetX
+                        val sy = localOffset.y.toFloat() + state.shadowOffsetY
+                        shadowDiv.style.transform = "translate3d(${sx}px, ${sy}px, 0px)"
+                    }
+                }
+            }
+        } else {
+            val leftFlowMode = state.lastFlowStyle?.useFlowPosition == true
+            if (leftFlowMode) {
+                hostEl.style.position = "absolute"
+                hostEl.style.left = "0px"
+                hostEl.style.top = "0px"
+                hostEl.style.removeProperty("flex-shrink")
+                hostEl.style.removeProperty("margin-left")
+                hostEl.style.removeProperty("margin-top")
+                hostEl.style.removeProperty("align-self")
+                hostEl.style.removeProperty("justify-self")
+                hostEl.style.removeProperty("grid-area")
+                state.lastFlowStyle = null
+            }
+            if (leftFlowMode || offsetChanged || needsDraw) {
+                hostEl.style.transform = "translate3d(${localOffset.x}px, ${localOffset.y}px, 0px)"
+                state.lastLocalX = localOffset.x
+                state.lastLocalY = localOffset.y
+                if (offsetChanged && !needsDraw) {
+                    shadowDomMap[node]?.let { shadowDiv ->
+                        val sx = localOffset.x.toFloat() + state.shadowOffsetX
+                        val sy = localOffset.y.toFloat() + state.shadowOffsetY
+                        shadowDiv.style.transform = "translate3d(${sx}px, ${sy}px, 0px)"
+                    }
                 }
             }
         }
@@ -1261,6 +1373,7 @@ internal class DomComposeOwner(
                 val next = childScan.nextElementSibling
                 val tag = childScan.tagName.lowercase()
                 when {
+                    childScan.hasAttribute("data-luta-form") -> Unit
                     tag == "svg" && childScan.hasAttribute("data-luta-svg") -> {
                         childScan.innerHTML = ""
                     }
@@ -1288,6 +1401,7 @@ internal class DomComposeOwner(
             currentDrawingNodeHasShadow = false
             currentDrawingHasOuterClip = false
             currentDrawingHasLayerTransform = false
+            currentDrawingUsesFlowPosition = usesFlow
             currentDrawingAccumAlpha = 1f
             hostEl.style.boxShadow = ""
             hostEl.style.border = if (state.isButton) "none" else ""
@@ -1300,8 +1414,8 @@ internal class DomComposeOwner(
             hostEl.removeAttribute("data-luta-gradient")
             hostEl.style.backgroundColor = if (state.isButton) "transparent" else ""
 
+            val domCanvas = DomCanvas(hostEl)
             try {
-                val domCanvas = DomCanvas(hostEl)
                 domCanvas.suppressEditableText = isInEditableSubtree
                 domCanvas.suppressEditableShapes = isInEditableSubtree && node !== activeEditableRootNode
                 val outerPos = node.outerCoordinator.position
@@ -1318,6 +1432,8 @@ internal class DomComposeOwner(
             } catch (t: Throwable) {
                 // Draw will catch up once layout pass finalizes
             } finally {
+                state.lastBorderWidthPx = domCanvas.appliedBorderWidthPx
+                currentDrawingUsesFlowPosition = false
                 if (!currentDrawingUsedDecoupledShadow) {
                     shadowDomMap.remove(node)?.remove()
                 }
@@ -1367,9 +1483,53 @@ internal class DomComposeOwner(
 
         var anyDescendantRedrew = false
         val zChildren = node.zSortedChildren
+        val placedChildren = ArrayList<LayoutNode>(zChildren.size)
+        val childBoxes = ArrayList<ChildBox>(zChildren.size)
         for (i in 0 until zChildren.size) {
             val child = zChildren[i]
-            if (syncNodeTreeToDom(child, childInheritInvalidation, isInEditableSubtree)) {
+            if (child.isAttached && child.isPlaced) {
+                placedChildren.add(child)
+                val childOffset = computeLayoutOffsetRelativeToParentOuter(child)
+                val childHasLayerTransform = nodeStateMap[child]?.hasLayerTransform == true
+                childBoxes.add(
+                    ChildBox(
+                        x = childOffset.x,
+                        y = childOffset.y,
+                        width = child.width,
+                        height = child.height,
+                        hasLayerTransform = childHasLayerTransform,
+                    )
+                )
+            }
+        }
+
+        val eligibleForFlow = !isEditableSubtreeRoot &&
+            interopHolder == null &&
+            !state.isCheckbox &&
+            !state.isSwitch &&
+            !state.isRadioButton &&
+            placedChildren.isNotEmpty()
+        var layoutPlan = DomLayoutClassifier.classify(
+            containerWidth = nodeW,
+            containerHeight = nodeH,
+            borderWidthPx = state.lastBorderWidthPx,
+            children = childBoxes,
+            eligibleForFlow = eligibleForFlow,
+        )
+        applyContainerLayoutPlan(hostEl, state, layoutPlan)
+
+        val placedChildStyleMap = if (placedChildren.isNotEmpty()) {
+            HashMap<LayoutNode, ChildFlowStyle>(placedChildren.size).also { map ->
+                for (i in placedChildren.indices) {
+                    map[placedChildren[i]] = layoutPlan.childStyles[i]
+                }
+            }
+        } else null
+
+        for (i in 0 until zChildren.size) {
+            val child = zChildren[i]
+            val childFlow = placedChildStyleMap?.get(child)
+            if (syncNodeTreeToDom(child, childInheritInvalidation, isInEditableSubtree, childFlow)) {
                 anyDescendantRedrew = true
             }
             if (child.isAttached && child.isPlaced) {
@@ -1382,9 +1542,22 @@ internal class DomComposeOwner(
             }
         }
 
+        if (layoutPlan.mode != DomLayoutMode.ABSOLUTE && placedChildren.any { nodeStateMap[it]?.hasLayerTransform == true }) {
+            layoutPlan = DomLayoutClassifier.classify(nodeW, nodeH, state.lastBorderWidthPx, childBoxes, false)
+            applyContainerLayoutPlan(hostEl, state, layoutPlan)
+            for (i in 0 until zChildren.size) {
+                val child = zChildren[i]
+                if (nodeStateMap[child]?.hasLayerTransform == true) {
+                    nodeStateMap[child]?.drawDirty = true
+                }
+                syncNodeTreeToDom(child, childInheritInvalidation, isInEditableSubtree, null)
+            }
+        }
+
         if (isEditableSubtreeRoot) {
             val req = activeInputMethodRequest
             if (req != null) {
+                val (autocompleteToken, fieldName) = resolveEditableAutofillMeta(activeEditableRootNode)
                 domTextInputService.updateHostAndRect(
                     hostElement = hostEl,
                     fieldRect = resolveEditableRect(req),
@@ -1392,6 +1565,8 @@ internal class DomComposeOwner(
                     textStyle = req.textLayoutResult()?.layoutInput?.style,
                     density = density,
                     capturedStyle = activeCapturedEditableTextStyle,
+                    autocompleteToken = autocompleteToken,
+                    fieldName = fieldName,
                 )
             }
         }
@@ -1698,10 +1873,17 @@ internal class DomComposeOwner(
                         layerRotationZ != 0f || layerTranslationX != 0f || layerTranslationY != 0f
                     if (hasLayerTransform) {
                         currentDrawingHasLayerTransform = true
-                        val base = currentDrawingLocalOffset
                         host.style.setProperty("transform-origin", "${layerPivotX * 100f}% ${layerPivotY * 100f}%")
-                        val txCss = base.x.toFloat() + layerTranslationX
-                        val tyCss = base.y.toFloat() + layerTranslationY
+                        val txCss = if (currentDrawingUsesFlowPosition) {
+                            layerTranslationX
+                        } else {
+                            currentDrawingLocalOffset.x.toFloat() + layerTranslationX
+                        }
+                        val tyCss = if (currentDrawingUsesFlowPosition) {
+                            layerTranslationY
+                        } else {
+                            currentDrawingLocalOffset.y.toFloat() + layerTranslationY
+                        }
                         val sb = StringBuilder("translate3d(${txCss}px, ${tyCss}px, 0px)")
                         if (layerRotationZ != 0f) sb.append(" rotate(${layerRotationZ}deg)")
                         if (layerScaleX != 1f || layerScaleY != 1f) sb.append(" scale($layerScaleX, $layerScaleY)")
@@ -1888,6 +2070,19 @@ internal class DomComposeOwner(
         return false
     }
 
+    private fun resolveEditableAutofillMeta(rootNode: LayoutNode?): Pair<String?, String?> {
+        if (rootNode == null) return null to null
+        val config = rootNode.semanticsConfiguration
+        val mergedConfig = if (rootNode.nodes.has(Nodes.Semantics)) {
+            SemanticsNode(rootNode, mergingEnabled = true).config
+        } else config
+        val contentType = config?.getOrNull(SemanticsProperties.ContentType)
+            ?: mergedConfig?.getOrNull(SemanticsProperties.ContentType)
+        val testTag = config?.getOrNull(SemanticsProperties.TestTag)
+            ?: mergedConfig?.getOrNull(SemanticsProperties.TestTag)
+        return contentType?.toHtmlAutocompleteToken() to testTag
+    }
+
     private fun isEditablePassword(
         request: PlatformTextInputMethodRequest,
         rootNode: LayoutNode?,
@@ -1996,6 +2191,7 @@ internal class DomComposeOwner(
                     val innerNode = refreshActiveEditableTarget(request)
                     val initialHost = innerNode?.let { nodeDomMap[it] }
                     val initialRect = resolveEditableRect(request)
+                    val (initialAutocomplete, initialFieldName) = resolveEditableAutofillMeta(activeEditableRootNode)
                     domTextInputService.startExternalSession(
                         value = request.value(),
                         imeOptions = request.imeOptions,
@@ -2004,6 +2200,8 @@ internal class DomComposeOwner(
                         fieldRect = initialRect,
                         textStyle = request.textLayoutResult()?.layoutInput?.style,
                         density = density,
+                        autocompleteToken = initialAutocomplete,
+                        fieldName = initialFieldName,
                         onEditCommand = request.onEditCommand,
                         onImeAction = request.onImeAction,
                     )
@@ -2023,12 +2221,15 @@ internal class DomComposeOwner(
                             }.collect {
                                 val updatedInner = refreshActiveEditableTarget(request)
                                 val updatedHost = updatedInner?.let { nodeDomMap[it] }
+                                val (updatedAutocomplete, updatedFieldName) = resolveEditableAutofillMeta(activeEditableRootNode)
                                 domTextInputService.updateHostAndRect(
                                     hostElement = updatedHost,
                                     fieldRect = resolveEditableRect(request),
                                     isPassword = isEditablePassword(request, activeEditableRootNode),
                                     textStyle = request.textLayoutResult()?.layoutInput?.style,
                                     density = density,
+                                    autocompleteToken = updatedAutocomplete,
+                                    fieldName = updatedFieldName,
                                 )
                             }
                         }
@@ -2150,6 +2351,15 @@ private fun ensureBaseDomStyles() {
             user-select: text;
             -webkit-user-select: text;
             cursor: text;
+        }
+        form[data-luta-form="true"] {
+            appearance: none;
+            -webkit-appearance: none;
+            background: transparent;
+            border: none;
+            margin: 0;
+            padding: 0;
+            pointer-events: none;
         }
     """.trimIndent()
     head.appendChild(style)
