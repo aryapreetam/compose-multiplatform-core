@@ -98,7 +98,8 @@ actual fun Dialog(
             dismissOnBackPress = properties.dismissOnBackPress,
             clippingEnabled = false,
             hasScrim = true,
-            scrimColor = properties.scrimColor
+            scrimColor = properties.scrimColor,
+            isDialog = true,
         ),
         content = content
     )

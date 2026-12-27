@@ -90,13 +90,28 @@ val LocalPlatformWindowInsets = staticCompositionLocalOf<PlatformWindowInsets> {
 }
 
 @InternalComposeUiApi
-val PlatformWindowInsets.safeDrawing: PlatformInsets get() = PlatformInsets.Zero
+val PlatformWindowInsets.safeDrawing: PlatformInsets get() = object : PlatformInsets {
+    override val left: Int get() = maxOf(displayCutout.left, ime.left, systemBars.left)
+    override val top: Int get() = maxOf(displayCutout.top, ime.top, systemBars.top)
+    override val right: Int get() = maxOf(displayCutout.right, ime.right, systemBars.right)
+    override val bottom: Int get() = maxOf(displayCutout.bottom, ime.bottom, systemBars.bottom)
+}
 
 @InternalComposeUiApi
-val PlatformWindowInsets.safeGestures: PlatformInsets get() = PlatformInsets.Zero
+val PlatformWindowInsets.safeGestures: PlatformInsets get() = object : PlatformInsets {
+    override val left: Int get() = maxOf(mandatorySystemGestures.left, systemGestures.left, tappableElement.left, waterfall.left)
+    override val top: Int get() = maxOf(mandatorySystemGestures.top, systemGestures.top, tappableElement.top, waterfall.top)
+    override val right: Int get() = maxOf(mandatorySystemGestures.right, systemGestures.right, tappableElement.right, waterfall.right)
+    override val bottom: Int get() = maxOf(mandatorySystemGestures.bottom, systemGestures.bottom, tappableElement.bottom, waterfall.bottom)
+}
 
 @InternalComposeUiApi
-val PlatformWindowInsets.safeContent: PlatformInsets get() = PlatformInsets.Zero
+val PlatformWindowInsets.safeContent: PlatformInsets get() = object : PlatformInsets {
+    override val left: Int get() = maxOf(safeDrawing.left, safeGestures.left)
+    override val top: Int get() = maxOf(safeDrawing.top, safeGestures.top)
+    override val right: Int get() = maxOf(safeDrawing.right, safeGestures.right)
+    override val bottom: Int get() = maxOf(safeDrawing.bottom, safeGestures.bottom)
+}
 
 @Composable
 internal fun PlatformWindowInsets.exclude(

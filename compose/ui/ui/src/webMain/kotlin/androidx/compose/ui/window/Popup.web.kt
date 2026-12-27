@@ -21,6 +21,8 @@ import androidx.compose.runtime.Composition
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.LocalHostDefaultProvider
+import androidx.compose.runtime.currentCompositeKeyHashCode
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,9 +42,14 @@ import androidx.compose.ui.platform.DefaultUiApplier
 import androidx.compose.ui.platform.DomComposeOwner
 import androidx.compose.ui.platform.DomUriHandler
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalInternalNavigationEventDispatcherOwner
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.ProvideCommonCompositionLocals
+import androidx.navigationevent.NavigationEvent
+import androidx.navigationevent.NavigationEventHandler
+import androidx.navigationevent.NavigationEventInfo
+import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -71,6 +78,8 @@ actual class PopupProperties @ExperimentalComposeUiApi constructor(
     internal var hasScrim: Boolean = false
         private set
     internal var scrimColor: Color? = null
+        private set
+    internal var isDialog: Boolean = false
         private set
 
     @OptIn(ExperimentalComposeUiApi::class)
@@ -133,6 +142,7 @@ actual class PopupProperties @ExperimentalComposeUiApi constructor(
         clippingEnabled: Boolean,
         hasScrim: Boolean,
         scrimColor: Color?,
+        isDialog: Boolean = false,
     ) : this(
         focusable = focusable,
         dismissOnBackPress = dismissOnBackPress,
@@ -144,6 +154,7 @@ actual class PopupProperties @ExperimentalComposeUiApi constructor(
     ) {
         this.hasScrim = hasScrim
         this.scrimColor = scrimColor
+        this.isDialog = isDialog
     }
 
     @OptIn(ExperimentalComposeUiApi::class)
@@ -158,7 +169,8 @@ actual class PopupProperties @ExperimentalComposeUiApi constructor(
             usePlatformInsets == other.usePlatformInsets &&
             consumePointerInputOutside == other.consumePointerInputOutside &&
             hasScrim == other.hasScrim &&
-            scrimColor == other.scrimColor
+            scrimColor == other.scrimColor &&
+            isDialog == other.isDialog
     }
 
     @OptIn(ExperimentalComposeUiApi::class)
@@ -172,6 +184,7 @@ actual class PopupProperties @ExperimentalComposeUiApi constructor(
         result = 31 * result + consumePointerInputOutside.hashCode()
         result = 31 * result + hasScrim.hashCode()
         result = 31 * result + (scrimColor?.hashCode() ?: 0)
+        result = 31 * result + isDialog.hashCode()
         return result
     }
 }
@@ -251,6 +264,12 @@ actual fun Popup(
     val windowInfo = LocalWindowInfo.current
     val currentSystemTheme by rememberUpdatedState(LocalSystemTheme.current)
     val parentComposition = rememberCompositionContext()
+    val parentNavOwner = LocalNavigationEventDispatcherOwner.current
+    val parentInternalNavOwner = LocalInternalNavigationEventDispatcherOwner.current
+    val parentNavDispatcher = parentNavOwner?.navigationEventDispatcher
+        ?: parentInternalNavOwner?.navigationEventDispatcher
+    val parentHostDefaultProvider = LocalHostDefaultProvider.current
+    val compositeKey = currentCompositeKeyHashCode
 
     val anchorBoundsState = remember { mutableStateOf<IntRect?>(null) }
     val onAnchorChanged = remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -276,7 +295,7 @@ actual fun Popup(
         layout(0, 0) {}
     }
 
-    DisposableEffect(properties, density, layoutDirection, parentComposition) {
+    DisposableEffect(properties, density, layoutDirection, parentComposition, parentNavDispatcher) {
         val backdropZ = nextPopupZIndex
         val overlayZ = nextPopupZIndex + 1
         nextPopupZIndex += 2
@@ -286,6 +305,11 @@ actual fun Popup(
         // Absolute overlay container mounted at rootContainer level with monotonically increasing z-index
         val overlayDiv = (document.createElement("div") as HTMLElement).apply {
             setAttribute("data-luta-popup-overlay", "true")
+            setAttribute("data-luta-overlay", if (properties.isDialog) "dialog" else "popup")
+            if (properties.isDialog) {
+                setAttribute("role", "dialog")
+                setAttribute("aria-modal", "true")
+            }
             style.position = "absolute"
             style.left = "0px"
             style.top = "0px"
@@ -342,20 +366,38 @@ actual fun Popup(
             kotlinx.browser.window.addEventListener("pointerdown", outsideListener)
         }
 
-        val keyListener: (org.w3c.dom.events.Event) -> Unit = { e ->
-            val ke = e as? org.w3c.dom.events.KeyboardEvent
-            if (ke?.key == "Escape" && properties.dismissOnBackPress) {
-                currentOnDismiss?.invoke()
+        val popupBackHandler: DomBackClickEventHandler? =
+            if (properties.focusable && parentNavDispatcher != null) {
+                DomBackClickEventHandler(compositeKey, isEnabled = properties.dismissOnBackPress) {
+                    currentOnDismiss?.invoke()
+                }.also { handler ->
+                    parentNavDispatcher.addHandler(handler)
+                }
+            } else {
+                null
             }
-        }
-        kotlinx.browser.window.addEventListener("keydown", keyListener)
+
+        val keyListener: ((org.w3c.dom.events.Event) -> Unit)? =
+            if (popupBackHandler == null) {
+                val listener: (org.w3c.dom.events.Event) -> Unit = { e ->
+                    val ke = e as? org.w3c.dom.events.KeyboardEvent
+                    if (ke?.key == "Escape" && properties.dismissOnBackPress) {
+                        currentOnDismiss?.invoke()
+                    }
+                }
+                kotlinx.browser.window.addEventListener("keydown", listener)
+                listener
+            } else {
+                null
+            }
 
         rootContainer.appendChild(overlayDiv)
 
         val popupOwner = DomComposeOwner(
             rootContainer = overlayDiv,
             density = density,
-            isPopup = true
+            isPopup = true,
+            initialLayoutDirection = layoutDirection,
         )
 
         fun updatePosition(width: Int, height: Int) {
@@ -398,11 +440,21 @@ actual fun Popup(
             ProvideCommonCompositionLocals(
                 owner = popupOwner,
                 content = {
+                    val baseProviders = buildList {
+                        add(LocalActiveClipEventsTarget provides { overlayDiv })
+                        add(LocalDomRootContainer provides rootContainer)
+                        add(androidx.compose.ui.platform.LocalPlatformWindowInsets provides androidx.compose.ui.platform.EmptyPlatformWindowInsets)
+                        add(LocalSystemTheme provides currentSystemTheme)
+                        add(LocalLayoutDirection provides layoutDirection)
+                        if (parentInternalNavOwner != null) {
+                            add(LocalInternalNavigationEventDispatcherOwner provides parentInternalNavOwner)
+                        }
+                        if (parentHostDefaultProvider != null) {
+                            add(LocalHostDefaultProvider provides parentHostDefaultProvider)
+                        }
+                    }
                     CompositionLocalProvider(
-                        LocalActiveClipEventsTarget provides { overlayDiv },
-                        LocalDomRootContainer provides rootContainer,
-                        androidx.compose.ui.platform.LocalPlatformWindowInsets provides androidx.compose.ui.platform.EmptyPlatformWindowInsets,
-                        LocalSystemTheme provides currentSystemTheme,
+                        values = baseProviders.toTypedArray(),
                         content = {
                             currentContent()
                         }
@@ -414,7 +466,10 @@ actual fun Popup(
         popupOwner.requestLayoutPass()
 
         onDispose {
-            kotlinx.browser.window.removeEventListener("keydown", keyListener)
+            popupBackHandler?.remove()
+            keyListener?.let {
+                kotlinx.browser.window.removeEventListener("keydown", it)
+            }
             passiveOutsideClickListener?.let {
                 kotlinx.browser.window.removeEventListener("pointerdown", it)
             }
@@ -430,3 +485,33 @@ actual fun Popup(
         onAnchorChanged.value?.invoke()
     }
 }
+
+private class DomBackClickEventHandler(
+    compositeKey: androidx.compose.runtime.CompositeKeyHashCode,
+    isEnabled: Boolean,
+    private val onBack: () -> Unit,
+) : NavigationEventHandler<NavigationEventInfo>(
+    initialInfo = DomBackClickHandlerInfo(compositeKey),
+    isBackEnabled = isEnabled,
+) {
+    private var isProgressEvent = false
+
+    override fun onBackProgressed(event: NavigationEvent) {
+        isProgressEvent = true
+    }
+
+    override fun onBackCompleted() {
+        if (!isProgressEvent && isBackEnabled) {
+            onBack()
+        }
+        isProgressEvent = false
+    }
+
+    override fun onBackCancelled() {
+        isProgressEvent = false
+    }
+}
+
+private data class DomBackClickHandlerInfo(
+    val compositeKey: androidx.compose.runtime.CompositeKeyHashCode,
+) : NavigationEventInfo()

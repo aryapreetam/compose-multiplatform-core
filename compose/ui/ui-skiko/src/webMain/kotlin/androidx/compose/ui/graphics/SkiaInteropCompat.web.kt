@@ -111,7 +111,13 @@ fun SkColorFilter.asComposeColorFilter(): ColorFilter = DomColorFilter().asCompo
 fun ColorFilter.asSkiaColorFilter(): SkColorFilter = SkColorFilter()
 
 @OptIn(InternalComposeUiApi::class)
-fun SkShader.asComposeShader(): Shader = Shader(DomShader())
+fun SkShader.asComposeShader(): Shader {
+    DomDevDiagnostics.warnUnsupportedOnce(
+        apiKey = "RuntimeShader.asComposeShader",
+        message = "Skia RuntimeShader/SkShader interop is not executed by the DOM renderer. Use CSS/SVG gradients, HtmlElementView, or Engine.CANVAS."
+    )
+    return Shader(DomShader())
+}
 
 @OptIn(InternalComposeUiApi::class)
 fun SkImageFilter.asComposeRenderEffect(): RenderEffect =

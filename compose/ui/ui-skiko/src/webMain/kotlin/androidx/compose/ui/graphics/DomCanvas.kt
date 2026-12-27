@@ -1139,7 +1139,12 @@ class DomCanvas(
         drawPoints(pointMode, list, paint)
     }
 
-    override fun drawVertices(vertices: Vertices, blendMode: BlendMode, paint: Paint) {}
+    override fun drawVertices(vertices: Vertices, blendMode: BlendMode, paint: Paint) {
+        DomDevDiagnostics.warnUnsupportedOnce(
+            apiKey = "Canvas.drawVertices",
+            message = "Vertex mesh drawing is not supported by the DOM/SVG renderer. Use HtmlElementView (<canvas>/WebGL) or Engine.CANVAS."
+        )
+    }
     override fun enableZ() {}
     override fun disableZ() {}
 

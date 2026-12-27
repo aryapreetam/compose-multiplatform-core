@@ -49,6 +49,12 @@ private class WebWindowInsets(
         get() = PlatformInsets(getTop = { safeArea().top }, getBottom = { safeArea().bottom })
     override val tappableElement: PlatformInsets
         get() = PlatformInsets(getTop = { safeArea().top })
+
+    override fun excluding(safeInsets: Boolean, ime: Boolean): PlatformWindowInsets =
+        WebWindowInsets(
+            safeArea = if (safeInsets) { { PlatformInsets.Zero } } else safeArea,
+            keyboard = if (ime) { { PlatformInsets.Zero } } else keyboard,
+        )
 }
 
 /**
@@ -70,7 +76,8 @@ private class WebWindowInsets(
  */
 internal class WebWindowInsetsManager(
     private val densityProvider: () -> Density,
-    canvas: Element
+    canvas: Element,
+    private val onInsetsChanged: () -> Unit = {},
 ) {
     private var canvasRect: DOMRect = canvas.getBoundingClientRect()
         set(value) {
@@ -94,6 +101,8 @@ internal class WebWindowInsetsManager(
     init {
         installSafeAreaCssProperties()
         imeEventsListener = initImeTracking()
+        readAndUpdateSafeArea()
+        readAndUpdateIme()
     }
 
     fun dispose() {
@@ -127,13 +136,18 @@ internal class WebWindowInsetsManager(
         val adjustedRight = maxOf(0f, readCssVarRight() - (vw - canvasRect.right.toFloat()))
         val adjustedBottom = maxOf(0f, readCssVarBottom() - (vh - canvasRect.bottom.toFloat()))
 
-        safeAreaInsets.value = with(densityProvider()) {
+        val next = with(densityProvider()) {
             PlatformInsets(
                 left = adjustedLeft.dp.roundToPx(),
                 top = adjustedTop.dp.roundToPx(),
                 right = adjustedRight.dp.roundToPx(),
                 bottom = adjustedBottom.dp.roundToPx()
             )
+        }
+        val prev = safeAreaInsets.value
+        if (prev.left != next.left || prev.top != next.top || prev.right != next.right || prev.bottom != next.bottom) {
+            safeAreaInsets.value = next
+            onInsetsChanged()
         }
     }
 
@@ -146,8 +160,13 @@ internal class WebWindowInsetsManager(
         val vh = window.innerHeight.toFloat()
         val adjustedBottom = maxOf(0f, rawHeight - (vh - canvasRect.bottom.toFloat()))
 
-        imeInsets.value = with(densityProvider()) {
+        val next = with(densityProvider()) {
             PlatformInsets(bottom = adjustedBottom.dp.roundToPx())
+        }
+        val prev = imeInsets.value
+        if (prev.bottom != next.bottom) {
+            imeInsets.value = next
+            onInsetsChanged()
         }
     }
 }
@@ -162,10 +181,10 @@ internal class WebWindowInsetsManager(
 private fun installSafeAreaCssProperties(): Unit = js(
     """(function() {
         let s = document.documentElement.style;
-        s.setProperty('--cmp-safe-top', 'env(safe-area-inset-top, 0px)');
-        s.setProperty('--cmp-safe-right', 'env(safe-area-inset-right, 0px)');
-        s.setProperty('--cmp-safe-bottom', 'env(safe-area-inset-bottom, 0px)');
-        s.setProperty('--cmp-safe-left', 'env(safe-area-inset-left, 0px)');
+        if (!s.getPropertyValue('--cmp-safe-top')) s.setProperty('--cmp-safe-top', 'env(safe-area-inset-top, 0px)');
+        if (!s.getPropertyValue('--cmp-safe-right')) s.setProperty('--cmp-safe-right', 'env(safe-area-inset-right, 0px)');
+        if (!s.getPropertyValue('--cmp-safe-bottom')) s.setProperty('--cmp-safe-bottom', 'env(safe-area-inset-bottom, 0px)');
+        if (!s.getPropertyValue('--cmp-safe-left')) s.setProperty('--cmp-safe-left', 'env(safe-area-inset-left, 0px)');
     })()"""
 )
 

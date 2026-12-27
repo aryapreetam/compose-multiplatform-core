@@ -16,15 +16,23 @@
 
 package androidx.compose.ui.graphics.blur
 
+import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.DomDevDiagnostics
 import androidx.compose.ui.graphics.RenderEffect
 import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.unit.Density
 
 // TODO https://youtrack.jetbrains.com/issue/CMP-10799
-private fun progressiveBlurNoOp(edgeTreatment: TileMode): RenderEffect =
-    BlurEffect(null, 0f, 0f, edgeTreatment)
+@OptIn(InternalComposeUiApi::class)
+private fun progressiveBlurNoOp(edgeTreatment: TileMode): RenderEffect {
+    DomDevDiagnostics.warnUnsupportedOnce(
+        apiKey = "ProgressiveBlurEffect",
+        message = "Progressive blur shaders are not executed by the DOM renderer. Use BlurEffect, HtmlElementView, or Engine.CANVAS."
+    )
+    return BlurEffect(null, 0f, 0f, edgeTreatment)
+}
 
 internal actual fun ActualProgressiveBlurEffect(
     spec: BlurUniform,

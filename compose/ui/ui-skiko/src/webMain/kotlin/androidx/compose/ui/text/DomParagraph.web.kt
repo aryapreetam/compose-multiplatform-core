@@ -38,9 +38,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.ResolvedTextDirection
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.isSpecified
 import kotlinx.browser.document
 import org.w3c.dom.HTMLElement
@@ -51,6 +53,59 @@ import kotlin.math.roundToInt
 
 private fun hasBrowserDocumentJs(): Boolean =
     js("typeof document !== 'undefined' && document !== null")
+
+private fun isStrongRtlCodePoint(cp: Int): Boolean =
+    cp in 0x0590..0x08FF ||
+        cp in 0xFB1D..0xFDFF ||
+        cp in 0xFE70..0xFEFC ||
+        cp in 0x10800..0x10FFF ||
+        cp in 0x1E800..0x1EFFF
+
+private fun isStrongLtrCodePoint(cp: Int): Boolean =
+    cp in 'A'.code..'Z'.code ||
+        cp in 'a'.code..'z'.code ||
+        cp in 0x00C0..0x02AF ||
+        cp in 0x0370..0x052F ||
+        cp in 0x0900..0x1FFF ||
+        cp in 0x2C00..0xD7AF
+
+internal fun detectFirstStrongDirection(text: String): ResolvedTextDirection? {
+    var i = 0
+    while (i < text.length) {
+        val ch = text[i]
+        val cp = if (ch.isHighSurrogate() && i + 1 < text.length && text[i + 1].isLowSurrogate()) {
+            val high = ch.code
+            val low = text[i + 1].code
+            i += 2
+            ((high - 0xD800) shl 10) + (low - 0xDC00) + 0x10000
+        } else {
+            i += 1
+            ch.code
+        }
+        if (isStrongRtlCodePoint(cp)) return ResolvedTextDirection.Rtl
+        if (isStrongLtrCodePoint(cp)) return ResolvedTextDirection.Ltr
+    }
+    return null
+}
+
+internal fun resolveParagraphDirection(text: String, textDirection: TextDirection): ResolvedTextDirection =
+    when (textDirection) {
+        TextDirection.Rtl -> ResolvedTextDirection.Rtl
+        TextDirection.Ltr -> ResolvedTextDirection.Ltr
+        TextDirection.ContentOrRtl -> detectFirstStrongDirection(text) ?: ResolvedTextDirection.Rtl
+        TextDirection.Content,
+        TextDirection.ContentOrLtr,
+        TextDirection.Unspecified -> detectFirstStrongDirection(text) ?: ResolvedTextDirection.Ltr
+        else -> ResolvedTextDirection.Ltr
+    }
+
+internal fun resolveTextUnitPx(unit: TextUnit, fontSizePx: Float, density: Density): Float =
+    when {
+        !unit.isSpecified -> 0f
+        unit.isEm -> unit.value * fontSizePx
+        unit.isSp -> with(density) { unit.toPx() }
+        else -> unit.value
+    }.coerceAtLeast(0f)
 
 internal object DomTextMeasurer {
     private val DEFAULT_FONT_FAMILY: String
@@ -202,6 +257,30 @@ internal object DomTextMeasurer {
     }
 }
 
+private data class LineSegment(
+    val startOffset: Int,
+    val endOffset: Int,
+    val text: String,
+    val x: Float,
+    val width: Float,
+    val height: Float,
+    val placeholderIndex: Int = -1,
+    val placeholderVerticalAlign: PlaceholderVerticalAlign? = null,
+)
+
+private data class LineMetrics(
+    val start: Int,
+    val end: Int,
+    val visibleEnd: Int,
+    val left: Float,
+    val width: Float,
+    val top: Float,
+    val height: Float,
+    val baseline: Float,
+    val ellipsized: Boolean,
+    val segments: List<LineSegment>,
+)
+
 @OptIn(InternalComposeUiApi::class)
 class DomParagraph(
     val text: String,
@@ -209,116 +288,531 @@ class DomParagraph(
     val maxLines: Int = Int.MAX_VALUE,
     val constraints: Constraints = Constraints(),
     val overflow: TextOverflow = TextOverflow.Clip,
+    val placeholders: List<AnnotatedString.Range<Placeholder>> = emptyList(),
+    val density: Density = Density(1f),
 ) : PlatformParagraph {
     private val fontSizePx = DomTextMeasurer.resolvedFontSizePx(style)
     private val lineHeightPx = DomTextMeasurer.resolvedLineHeightPx(style, fontSizePx)
+    private val paragraphDirection: ResolvedTextDirection = resolveParagraphDirection(text, style.textDirection)
+    private val isRtlParagraph: Boolean = paragraphDirection == ResolvedTextDirection.Rtl
+    private val safeMaxLines: Int = maxLines.coerceAtLeast(1)
 
-    override fun getLineAscent(lineIndex: Int): Float = fontSizePx * 0.9f
-    override fun getLineDescent(lineIndex: Int): Float = (lineHeightPx - fontSizePx * 0.9f).coerceAtLeast(0f)
+    private val sortedPlaceholders: List<IndexedValue<AnnotatedString.Range<Placeholder>>> =
+        placeholders
+            .withIndex()
+            .filter { it.value.start in 0..text.length && it.value.end in it.value.start..text.length }
+            .sortedBy { it.value.start }
+
+    private val hasPlaceholders: Boolean = sortedPlaceholders.isNotEmpty()
+    private val layoutLines: List<LineMetrics>
+    private val computedPlaceholderRects: List<Rect?>
+
+    override fun getLineAscent(lineIndex: Int): Float {
+        val line = lineAt(lineIndex)
+        return (line.baseline - line.top).coerceAtLeast(fontSizePx * 0.9f)
+    }
+
+    override fun getLineDescent(lineIndex: Int): Float {
+        val line = lineAt(lineIndex)
+        return (line.top + line.height - line.baseline).coerceAtLeast(0f)
+    }
 
     override val width: Float
     override val height: Float
     override val minIntrinsicWidth: Float
     override val maxIntrinsicWidth: Float
-    override val firstBaseline: Float get() = fontSizePx * 0.9f
-    override val lastBaseline: Float get() = height - (lineHeightPx - fontSizePx * 0.9f).coerceAtLeast(0f)
+    override val firstBaseline: Float
+        get() = layoutLines.firstOrNull()?.baseline ?: (fontSizePx * 0.9f)
+    override val lastBaseline: Float
+        get() = layoutLines.lastOrNull()?.baseline ?: (height - (lineHeightPx - fontSizePx * 0.9f).coerceAtLeast(0f))
     override val didExceedMaxLines: Boolean
     override val lineCount: Int
-    override val placeholderRects: List<Rect?> get() = emptyList()
+    override val placeholderRects: List<Rect?>
+        get() = computedPlaceholderRects
 
     init {
-        val singleLineW = DomTextMeasurer.measureSingleLineWidth(text, style)
-        maxIntrinsicWidth = singleLineW
-        val longestWord = text.split(' ', '\n').maxByOrNull { it.length } ?: text
-        minIntrinsicWidth = if (longestWord == text) singleLineW else DomTextMeasurer.measureSingleLineWidth(longestWord, style)
+        val (computedMaxW, computedMinW) = computeIntrinsicWidths(text, style, placeholders, density)
+        maxIntrinsicWidth = computedMaxW
+        minIntrinsicWidth = computedMinW
 
         val bounded = constraints.hasBoundedWidth && constraints.maxWidth < Constraints.Infinity
-        val layoutMaxW = if (bounded) constraints.maxWidth.toFloat() else singleLineW
-        width = if (bounded) layoutMaxW else singleLineW
+        val layoutMaxW = if (bounded) constraints.maxWidth.toFloat() else computedMaxW
+        width = if (bounded) layoutMaxW else computedMaxW
 
-        val needsWrap = (bounded && singleLineW > layoutMaxW + 0.5f && maxLines > 1) || text.contains('\n')
-        if (needsWrap) {
-            val (h, lines) = DomTextMeasurer.measureWrappedBlock(text, style, layoutMaxW, maxLines)
-            height = h
-            lineCount = lines
-            didExceedMaxLines = lines >= maxLines && singleLineW > layoutMaxW * maxLines
-        } else {
-            height = ceil(lineHeightPx)
+        val needsWrap = (bounded && computedMaxW > layoutMaxW + 0.5f && safeMaxLines > 1) || text.contains('\n')
+        if (!hasPlaceholders && !needsWrap) {
+            val lineH = ceil(lineHeightPx)
+            val lineW = computedMaxW.coerceAtMost(width)
+            val lineLeft = alignOffsetX(lineW, width)
+            height = lineH
             lineCount = 1
-            didExceedMaxLines = bounded && singleLineW > layoutMaxW + 0.5f && maxLines == 1
+            didExceedMaxLines = bounded && computedMaxW > layoutMaxW + 0.5f && safeMaxLines == 1
+            layoutLines = listOf(
+                LineMetrics(
+                    start = 0,
+                    end = text.length,
+                    visibleEnd = trimTrailingWhitespaceOffset(text, 0, text.length),
+                    left = lineLeft,
+                    width = lineW,
+                    top = 0f,
+                    height = lineH,
+                    baseline = fontSizePx * 0.9f,
+                    ellipsized = overflow == TextOverflow.Ellipsis && didExceedMaxLines,
+                    segments = if (text.isNotEmpty()) {
+                        listOf(LineSegment(0, text.length, text, 0f, computedMaxW, lineHeightPx))
+                    } else emptyList(),
+                )
+            )
+            computedPlaceholderRects = emptyList()
+        } else {
+            val rawLines = buildWrappedLines(
+                maxLineWidth = if (bounded) layoutMaxW else Float.POSITIVE_INFINITY,
+            )
+            val exceeded = rawLines.size > safeMaxLines ||
+                (bounded && rawLines.size == safeMaxLines && rawLines.last().contentWidth > layoutMaxW + 0.5f)
+            val keptRaw = if (rawLines.size > safeMaxLines) rawLines.take(safeMaxLines) else rawLines
+            val phRects = MutableList<Rect?>(placeholders.size) { null }
+            val builtLines = ArrayList<LineMetrics>(keptRaw.size)
+            var currY = 0f
+            for (li in keptRaw.indices) {
+                val rl = keptRaw[li]
+                val lineW = rl.contentWidth
+                val lineH = max(lineHeightPx, rl.maxPlaceholderHeight)
+                val lineBase = (lineH - fontSizePx * 0.9f).coerceAtLeast(0f).let { desc ->
+                    if (rl.maxPlaceholderHeight > lineHeightPx) {
+                        rl.maxPlaceholderHeight * 0.85f
+                    } else {
+                        fontSizePx * 0.9f
+                    }.coerceAtLeast(fontSizePx * 0.9f).coerceAtMost(lineH)
+                }
+                val lineLeft = alignOffsetX(lineW.coerceAtMost(width), width)
+                val isEllipsized = overflow == TextOverflow.Ellipsis && exceeded && li == keptRaw.lastIndex
+                builtLines.add(
+                    LineMetrics(
+                        start = rl.startOffset,
+                        end = rl.endOffset,
+                        visibleEnd = rl.visibleEndOffset,
+                        left = lineLeft,
+                        width = lineW,
+                        top = currY,
+                        height = lineH,
+                        baseline = currY + lineBase,
+                        ellipsized = isEllipsized,
+                        segments = rl.segments,
+                    )
+                )
+                for (seg in rl.segments) {
+                    if (seg.placeholderIndex in phRects.indices) {
+                        val phH = seg.height
+                        val top = when (seg.placeholderVerticalAlign) {
+                            PlaceholderVerticalAlign.Top,
+                            PlaceholderVerticalAlign.TextTop -> currY
+                            PlaceholderVerticalAlign.Bottom,
+                            PlaceholderVerticalAlign.TextBottom -> currY + lineH - phH
+                            PlaceholderVerticalAlign.Center,
+                            PlaceholderVerticalAlign.TextCenter -> currY + (lineH - phH) / 2f
+                            else -> currY + lineBase - phH
+                        }
+                        phRects[seg.placeholderIndex] = Rect(
+                            left = lineLeft + seg.x,
+                            top = top,
+                            right = lineLeft + seg.x + seg.width,
+                            bottom = top + phH,
+                        )
+                    }
+                }
+                currY += lineH
+            }
+            layoutLines = builtLines
+            computedPlaceholderRects = phRects
+            lineCount = builtLines.size.coerceAtLeast(1)
+            didExceedMaxLines = exceeded
+            val measuredWrapHeight = if (!hasPlaceholders && needsWrap) {
+                DomTextMeasurer.measureWrappedBlock(text, style, layoutMaxW, safeMaxLines).first
+            } else {
+                0f
+            }
+            height = ceil(max(currY, measuredWrapHeight)).coerceAtLeast(ceil(lineHeightPx))
         }
+    }
+
+    private data class RawLine(
+        val startOffset: Int,
+        val endOffset: Int,
+        val visibleEndOffset: Int,
+        val contentWidth: Float,
+        val maxPlaceholderHeight: Float,
+        val segments: List<LineSegment>,
+    )
+
+    private fun alignOffsetX(lineWidth: Float, boxWidth: Float): Float {
+        val slack = (boxWidth - lineWidth).coerceAtLeast(0f)
+        return when (style.textAlign) {
+            TextAlign.Center -> slack / 2f
+            TextAlign.Right -> slack
+            TextAlign.Left -> 0f
+            TextAlign.End -> if (isRtlParagraph) 0f else slack
+            TextAlign.Start -> if (isRtlParagraph) slack else 0f
+            else -> if (isRtlParagraph) slack else 0f
+        }
+    }
+
+    private fun buildWrappedLines(maxLineWidth: Float): List<RawLine> {
+        val tokens = tokenizeWithPlaceholders()
+        val lines = mutableListOf<RawLine>()
+        val currSegs = mutableListOf<LineSegment>()
+        var currWidth = 0f
+        var currMaxPhH = 0f
+        var currStart = 0
+
+        fun flushLine(endOffset: Int, nextStart: Int) {
+            val visEnd = trimTrailingWhitespaceOffset(text, currStart, endOffset)
+            lines.add(
+                RawLine(
+                    startOffset = currStart,
+                    endOffset = endOffset,
+                    visibleEndOffset = visEnd,
+                    contentWidth = currWidth,
+                    maxPlaceholderHeight = currMaxPhH,
+                    segments = currSegs.toList(),
+                )
+            )
+            currSegs.clear()
+            currWidth = 0f
+            currMaxPhH = 0f
+            currStart = nextStart
+        }
+
+        for (tok in tokens) {
+            if (tok.isNewline) {
+                flushLine(endOffset = tok.endOffset, nextStart = tok.endOffset)
+                continue
+            }
+            val fitsOnCurrent = currSegs.isEmpty() || currWidth + tok.width <= maxLineWidth + 0.5f
+            if (!fitsOnCurrent && maxLineWidth.isFinite()) {
+                val isWhitespace = tok.placeholderIndex < 0 && tok.text.all { it == ' ' || it == '\t' }
+                if (isWhitespace) {
+                    currSegs.add(tok.copy(x = currWidth))
+                    currWidth += tok.width
+                    flushLine(endOffset = tok.endOffset, nextStart = tok.endOffset)
+                    continue
+                }
+                val prevEnd = currSegs.lastOrNull()?.endOffset ?: tok.startOffset
+                flushLine(endOffset = prevEnd, nextStart = tok.startOffset)
+            }
+            if (tok.placeholderIndex < 0 && currSegs.isEmpty() && maxLineWidth.isFinite() && tok.width > maxLineWidth + 0.5f && tok.text.length > 1) {
+                // Break oversized single word across lines
+                var chunkStart = 0
+                while (chunkStart < tok.text.length) {
+                    var chunkEnd = chunkStart + 1
+                    var bestEnd = chunkEnd
+                    var bestW = DomTextMeasurer.measureSingleLineWidth(tok.text.substring(chunkStart, chunkEnd), style)
+                    while (chunkEnd < tok.text.length) {
+                        val nextEnd = chunkEnd + 1
+                        val w = DomTextMeasurer.measureSingleLineWidth(tok.text.substring(chunkStart, nextEnd), style)
+                        if (w <= maxLineWidth + 0.5f) {
+                            bestEnd = nextEnd
+                            bestW = w
+                            chunkEnd = nextEnd
+                        } else {
+                            break
+                        }
+                    }
+                    val slice = tok.text.substring(chunkStart, bestEnd)
+                    val sOff = tok.startOffset + chunkStart
+                    val eOff = tok.startOffset + bestEnd
+                    currSegs.add(LineSegment(sOff, eOff, slice, currWidth, bestW, lineHeightPx))
+                    currWidth += bestW
+                    chunkStart = bestEnd
+                    if (chunkStart < tok.text.length) {
+                        flushLine(endOffset = eOff, nextStart = eOff)
+                    }
+                }
+            } else {
+                currSegs.add(tok.copy(x = currWidth))
+                currWidth += tok.width
+                if (tok.placeholderIndex >= 0 && tok.height > currMaxPhH) {
+                    currMaxPhH = tok.height
+                }
+            }
+        }
+
+        if (currSegs.isNotEmpty() || lines.isEmpty()) {
+            flushLine(endOffset = text.length, nextStart = text.length)
+        }
+        return lines
+    }
+
+    private data class TokenInternal(
+        val startOffset: Int,
+        val endOffset: Int,
+        val text: String,
+        val width: Float,
+        val height: Float,
+        val isNewline: Boolean = false,
+        val placeholderIndex: Int = -1,
+        val placeholderVerticalAlign: PlaceholderVerticalAlign? = null,
+    ) {
+        fun copy(x: Float): LineSegment = LineSegment(
+            startOffset = startOffset,
+            endOffset = endOffset,
+            text = text,
+            x = x,
+            width = width,
+            height = height,
+            placeholderIndex = placeholderIndex,
+            placeholderVerticalAlign = placeholderVerticalAlign,
+        )
+    }
+
+    private fun tokenizeWithPlaceholders(): List<TokenInternal> {
+        val out = mutableListOf<TokenInternal>()
+        var cursor = 0
+        fun emitPlainRange(start: Int, end: Int) {
+            var i = start
+            while (i < end) {
+                val ch = text[i]
+                if (ch == '\n') {
+                    out.add(TokenInternal(i, i + 1, "\n", 0f, lineHeightPx, isNewline = true))
+                    i++
+                } else if (ch == ' ' || ch == '\t') {
+                    var j = i + 1
+                    while (j < end && (text[j] == ' ' || text[j] == '\t')) j++
+                    val s = text.substring(i, j)
+                    out.add(TokenInternal(i, j, s, DomTextMeasurer.measureSingleLineWidth(s, style), lineHeightPx))
+                    i = j
+                } else {
+                    var j = i + 1
+                    while (j < end && text[j] != '\n' && text[j] != ' ' && text[j] != '\t') j++
+                    val s = text.substring(i, j)
+                    out.add(TokenInternal(i, j, s, DomTextMeasurer.measureSingleLineWidth(s, style), lineHeightPx))
+                    i = j
+                }
+            }
+        }
+
+        for ((phIdx, range) in sortedPlaceholders) {
+            if (range.start < cursor) continue
+            if (range.start > cursor) emitPlainRange(cursor, range.start)
+            val ph = range.item
+            val phW = resolveTextUnitPx(ph.width, fontSizePx, density)
+            val phH = resolveTextUnitPx(ph.height, fontSizePx, density)
+            out.add(
+                TokenInternal(
+                    startOffset = range.start,
+                    endOffset = range.end,
+                    text = "",
+                    width = phW,
+                    height = phH,
+                    placeholderIndex = phIdx,
+                    placeholderVerticalAlign = ph.placeholderVerticalAlign,
+                )
+            )
+            cursor = range.end
+        }
+        if (cursor < text.length) emitPlainRange(cursor, text.length)
+        return out
+    }
+
+    private fun lineAt(lineIndex: Int): LineMetrics {
+        if (layoutLines.isEmpty()) {
+            return LineMetrics(0, text.length, text.length, 0f, 0f, 0f, lineHeightPx, fontSizePx * 0.9f, false, emptyList())
+        }
+        return layoutLines[lineIndex.coerceIn(0, layoutLines.lastIndex)]
     }
 
     override fun getPathForRange(start: Int, end: Int): Path {
         val path = Path()
         val s = start.coerceIn(0, text.length)
         val e = end.coerceIn(0, text.length)
-        if (s < e) {
-            val left = getHorizontalPosition(s, true)
-            val right = getHorizontalPosition(e, true)
-            if (right > left) {
-                path.addRect(Rect(left, 0f, right, lineHeightPx))
+        if (s >= e) return path
+        val startLine = getLineForOffset(s)
+        val endLine = getLineForOffset(e)
+        for (li in startLine..endLine) {
+            val line = lineAt(li)
+            val segStart = if (li == startLine) s else line.start
+            val segEnd = if (li == endLine) e else line.visibleEnd.coerceAtLeast(line.start)
+            val left = horizontalPositionOnLine(line, segStart)
+            val right = horizontalPositionOnLine(line, segEnd)
+            val l = minOf(left, right)
+            val r = maxOf(left, right)
+            if (r > l) {
+                path.addRect(Rect(l, line.top, r, line.top + line.height))
             }
         }
         return path
     }
 
     override fun getCursorRect(offset: Int): Rect {
-        val x = getHorizontalPosition(offset, true)
-        return Rect(x, 0f, x + 2f, lineHeightPx)
+        val clamped = offset.coerceIn(0, text.length)
+        val line = lineAt(getLineForOffset(clamped))
+        val x = horizontalPositionOnLine(line, clamped)
+        return Rect(x, line.top, x + 2f, line.top + line.height)
     }
 
-    override fun getLineLeft(lineIndex: Int): Float = 0f
-    override fun getLineRight(lineIndex: Int): Float = if (lineCount == 1) maxIntrinsicWidth.coerceAtMost(width) else width
-    override fun getLineTop(lineIndex: Int): Float = lineIndex * lineHeightPx
-    override fun getLineBaseline(lineIndex: Int): Float = lineIndex * lineHeightPx + firstBaseline
-    override fun getLineBottom(lineIndex: Int): Float = ((lineIndex + 1) * lineHeightPx).coerceAtMost(height)
-    override fun getLineHeight(lineIndex: Int): Float = lineHeightPx
-    override fun getLineWidth(lineIndex: Int): Float = if (lineCount == 1) maxIntrinsicWidth.coerceAtMost(width) else width
-    override fun getLineStart(lineIndex: Int): Int = 0
-    override fun getLineEnd(lineIndex: Int, visibleEnd: Boolean): Int = text.length
-    override fun isLineEllipsized(lineIndex: Int): Boolean =
-        overflow == TextOverflow.Ellipsis && didExceedMaxLines && lineIndex == lineCount - 1
-    override fun getLineForOffset(offset: Int): Int = 0
+    override fun getLineLeft(lineIndex: Int): Float = lineAt(lineIndex).left
+    override fun getLineRight(lineIndex: Int): Float {
+        val line = lineAt(lineIndex)
+        return line.left + line.width
+    }
+    override fun getLineTop(lineIndex: Int): Float = lineAt(lineIndex).top
+    override fun getLineBaseline(lineIndex: Int): Float = lineAt(lineIndex).baseline
+    override fun getLineBottom(lineIndex: Int): Float {
+        val line = lineAt(lineIndex)
+        return (line.top + line.height).coerceAtMost(height)
+    }
+    override fun getLineHeight(lineIndex: Int): Float = lineAt(lineIndex).height
+    override fun getLineWidth(lineIndex: Int): Float = lineAt(lineIndex).width
+    override fun getLineStart(lineIndex: Int): Int = lineAt(lineIndex).start
+    override fun getLineEnd(lineIndex: Int, visibleEnd: Boolean): Int {
+        val line = lineAt(lineIndex)
+        return if (visibleEnd) line.visibleEnd else line.end
+    }
+    override fun isLineEllipsized(lineIndex: Int): Boolean = lineAt(lineIndex).ellipsized
+
+    override fun getLineForOffset(offset: Int): Int {
+        if (layoutLines.size <= 1) return 0
+        val clamped = offset.coerceIn(0, text.length)
+        for (i in layoutLines.indices) {
+            val line = layoutLines[i]
+            val isLast = i == layoutLines.lastIndex
+            if (clamped < line.end || (isLast && clamped <= line.end)) {
+                return i
+            }
+        }
+        return layoutLines.lastIndex
+    }
+
+    private fun horizontalPositionOnLine(line: LineMetrics, offset: Int): Float {
+        val clamped = offset.coerceIn(line.start, line.end)
+        for (seg in line.segments) {
+            if (clamped <= seg.startOffset) {
+                return line.left + seg.x
+            }
+            if (clamped <= seg.endOffset) {
+                if (seg.placeholderIndex >= 0) {
+                    return line.left + if (clamped >= seg.endOffset) seg.x + seg.width else seg.x
+                }
+                val rel = (clamped - seg.startOffset).coerceIn(0, seg.text.length)
+                val prefixW = if (rel == 0) 0f else DomTextMeasurer.measureSingleLineWidth(seg.text.substring(0, rel), style)
+                return line.left + seg.x + prefixW
+            }
+        }
+        return line.left + line.width
+    }
 
     override fun getHorizontalPosition(offset: Int, usePrimaryDirection: Boolean): Float {
         val clamped = offset.coerceIn(0, text.length)
-        if (clamped == 0) return 0f
-        return DomTextMeasurer.measureSingleLineWidth(text.substring(0, clamped), style)
+        if (!hasPlaceholders && layoutLines.size == 1 && !isRtlParagraph && style.textAlign != TextAlign.Center && style.textAlign != TextAlign.Right && style.textAlign != TextAlign.End) {
+            if (clamped == 0) return 0f
+            return DomTextMeasurer.measureSingleLineWidth(text.substring(0, clamped), style)
+        }
+        return horizontalPositionOnLine(lineAt(getLineForOffset(clamped)), clamped)
     }
 
-    override fun getParagraphDirection(offset: Int): ResolvedTextDirection = ResolvedTextDirection.Ltr
-    override fun getBidiRunDirection(offset: Int): ResolvedTextDirection = ResolvedTextDirection.Ltr
+    override fun getParagraphDirection(offset: Int): ResolvedTextDirection = paragraphDirection
+
+    override fun getBidiRunDirection(offset: Int): ResolvedTextDirection {
+        if (text.isEmpty()) return paragraphDirection
+        val idx = offset.coerceIn(0, text.lastIndex)
+        val cp = text[idx].code
+        return when {
+            isStrongRtlCodePoint(cp) -> ResolvedTextDirection.Rtl
+            isStrongLtrCodePoint(cp) -> ResolvedTextDirection.Ltr
+            else -> paragraphDirection
+        }
+    }
 
     override fun getLineForVerticalPosition(vertical: Float): Int {
-        if (lineHeightPx <= 0f) return 0
-        return (vertical / lineHeightPx).toInt().coerceIn(0, (lineCount - 1).coerceAtLeast(0))
+        if (layoutLines.isEmpty()) return 0
+        if (vertical <= 0f) return 0
+        for (i in layoutLines.indices) {
+            val line = layoutLines[i]
+            if (vertical < line.top + line.height) return i
+        }
+        return layoutLines.lastIndex
     }
 
     override fun getOffsetForPosition(position: Offset): Int {
-        if (text.isEmpty() || position.x <= 0f) return 0
-        if (position.x >= maxIntrinsicWidth) return text.length
-        var lo = 0
-        var hi = text.length
-        while (lo < hi) {
-            val mid = (lo + hi + 1) / 2
-            val w = DomTextMeasurer.measureSingleLineWidth(text.substring(0, mid), style)
-            if (w <= position.x) lo = mid else hi = mid - 1
+        if (text.isEmpty()) return 0
+        val line = lineAt(getLineForVerticalPosition(position.y))
+        val targetX = position.x
+        if (targetX <= line.left) return line.start
+        if (targetX >= line.left + line.width) return line.visibleEnd
+        for (seg in line.segments) {
+            val segLeft = line.left + seg.x
+            val segRight = segLeft + seg.width
+            if (targetX < segLeft) return seg.startOffset
+            if (targetX <= segRight) {
+                if (seg.placeholderIndex >= 0) {
+                    return if (targetX - segLeft <= seg.width / 2f) seg.startOffset else seg.endOffset
+                }
+                var lo = 0
+                var hi = seg.text.length
+                while (lo < hi) {
+                    val mid = (lo + hi + 1) / 2
+                    val w = DomTextMeasurer.measureSingleLineWidth(seg.text.substring(0, mid), style)
+                    if (segLeft + w <= targetX) lo = mid else hi = mid - 1
+                }
+                return seg.startOffset + lo
+            }
         }
-        return lo
+        return line.visibleEnd
     }
 
     override fun getRangeForRect(
         rect: Rect,
         granularity: TextGranularity,
         inclusionStrategy: TextInclusionStrategy
-    ): TextRange = TextRange(0, text.length)
+    ): TextRange {
+        if (text.isEmpty() || rect.isEmpty) return TextRange.Zero
+        var matchStart = -1
+        var matchEnd = -1
+        for (line in layoutLines) {
+            if (line.top + line.height < rect.top || line.top > rect.bottom) continue
+            val lineStart = line.start
+            val lineEnd = line.visibleEnd
+            if (lineStart >= lineEnd) continue
+            if (granularity == TextGranularity.Word) {
+                var off = lineStart
+                while (off < lineEnd) {
+                    val wb = getWordBoundary(off)
+                    val s = wb.min.coerceAtLeast(lineStart)
+                    val e = wb.max.coerceAtMost(lineEnd)
+                    if (e <= s) {
+                        off++
+                        continue
+                    }
+                    val x0 = horizontalPositionOnLine(line, s)
+                    val x1 = horizontalPositionOnLine(line, e)
+                    val box = Rect(minOf(x0, x1), line.top, maxOf(x0, x1), line.top + line.height)
+                    if (inclusionStrategy.isIncluded(box, rect)) {
+                        if (matchStart < 0 || s < matchStart) matchStart = s
+                        if (e > matchEnd) matchEnd = e
+                    }
+                    off = e.coerceAtLeast(off + 1)
+                }
+            } else {
+                for (off in lineStart until lineEnd) {
+                    val x0 = horizontalPositionOnLine(line, off)
+                    val x1 = horizontalPositionOnLine(line, off + 1)
+                    val box = Rect(minOf(x0, x1), line.top, maxOf(x0, x1), line.top + line.height)
+                    if (inclusionStrategy.isIncluded(box, rect)) {
+                        if (matchStart < 0 || off < matchStart) matchStart = off
+                        if (off + 1 > matchEnd) matchEnd = off + 1
+                    }
+                }
+            }
+        }
+        return if (matchStart >= 0 && matchEnd >= matchStart) TextRange(matchStart, matchEnd) else TextRange.Zero
+    }
 
     override fun getBoundingBox(offset: Int): Rect {
         val safeOff = offset.coerceIn(0, text.length)
-        val x0 = getHorizontalPosition(safeOff, true)
-        val x1 = if (safeOff < text.length) getHorizontalPosition(safeOff + 1, true) else x0 + fontSizePx * 0.5f
-        return Rect(x0, 0f, x1, lineHeightPx)
+        val line = lineAt(getLineForOffset(safeOff))
+        val x0 = horizontalPositionOnLine(line, safeOff)
+        val x1 = if (safeOff < line.end) horizontalPositionOnLine(line, safeOff + 1) else x0 + fontSizePx * 0.5f
+        return Rect(minOf(x0, x1), line.top, maxOf(x0, x1), line.top + line.height)
     }
 
     override fun fillBoundingBoxes(range: TextRange, array: FloatArray, @IntRange(from = 0) arrayStart: Int) {
@@ -360,9 +854,12 @@ class DomParagraph(
 
         val cssAlign = when (style.textAlign) {
             TextAlign.Center -> "center"
-            TextAlign.End, TextAlign.Right -> "right"
+            TextAlign.Right -> "right"
+            TextAlign.Left -> "left"
+            TextAlign.End -> if (isRtlParagraph) "left" else "right"
+            TextAlign.Start -> if (isRtlParagraph) "right" else "left"
             TextAlign.Justify -> "justify"
-            else -> "left"
+            else -> if (isRtlParagraph) "right" else "left"
         }
         val cssFontFamily = DomTextMeasurer.cssFontFamily(style.fontFamily, style.fontWeight, style.fontStyle)
         val cssFontWeight = DomTextMeasurer.cssFontWeight(style.fontWeight)
@@ -408,7 +905,8 @@ class DomParagraph(
         val hasExplicitAlign = style.textAlign == TextAlign.Center ||
             style.textAlign == TextAlign.End ||
             style.textAlign == TextAlign.Right ||
-            style.textAlign == TextAlign.Justify
+            style.textAlign == TextAlign.Justify ||
+            (isRtlParagraph && style.textAlign != TextAlign.Left)
         val hostW = host.style.width.removeSuffix("px").toFloatOrNull() ?: width
         val availHostW = (hostW - domCanvas.translationX).coerceAtLeast(0f)
         val boxWidth = when {
@@ -423,6 +921,15 @@ class DomParagraph(
         span.style.width = "${ceil(boxWidth)}px"
 
         span.style.textAlign = cssAlign
+        if (isRtlParagraph) {
+            span.setAttribute("dir", "rtl")
+            span.style.setProperty("direction", "rtl")
+            span.style.setProperty("unicode-bidi", "isolate")
+        } else {
+            span.removeAttribute("dir")
+            span.style.removeProperty("direction")
+            span.style.removeProperty("unicode-bidi")
+        }
 
         span.style.fontFamily = cssFontFamily
         span.style.fontSize = "${fontSizePx}px"
@@ -431,12 +938,12 @@ class DomParagraph(
         span.style.lineHeight = "${lineHeightPx}px"
         span.style.letterSpacing = cssLetterSpacing
 
-        val singleLine = maxLines == 1 || (lineCount == 1 && !text.contains('\n'))
+        val singleLine = safeMaxLines == 1 || (lineCount == 1 && !text.contains('\n'))
         span.style.setProperty("white-space", if (singleLine) "pre" else "pre-wrap")
         span.style.setProperty("overflow-wrap", if (singleLine) "normal" else "break-word")
         span.style.setProperty("word-break", "normal")
 
-        if (overflow == TextOverflow.Ellipsis && maxLines == 1) {
+        if (overflow == TextOverflow.Ellipsis && safeMaxLines == 1) {
             span.style.setProperty("overflow", "hidden")
             span.style.setProperty("text-overflow", "ellipsis")
         } else {
@@ -469,8 +976,50 @@ class DomParagraph(
             span.style.setProperty("text-shadow", "none")
         }
 
-        if (span.textContent != text) {
-            span.textContent = text
+        if (!hasPlaceholders) {
+            if (span.textContent != text) {
+                span.textContent = text
+            }
+        } else {
+            span.innerHTML = ""
+            var cursor = 0
+            for ((phIdx, range) in sortedPlaceholders) {
+                if (range.start < cursor) continue
+                val phRect = computedPlaceholderRects.getOrNull(phIdx) ?: break
+                if (range.start > cursor) {
+                    val plain = text.substring(cursor, range.start).replace("\uFFFC", "")
+                    if (plain.isNotEmpty()) {
+                        span.appendChild(document.createTextNode(plain))
+                    }
+                }
+                val spacer = document.createElement("span") as HTMLSpanElement
+                spacer.setAttribute("data-luta-placeholder", "true")
+                spacer.style.display = "inline-block"
+                spacer.style.width = "${phRect.width}px"
+                spacer.style.height = "${phRect.height}px"
+                spacer.style.visibility = "hidden"
+                spacer.style.setProperty(
+                    "vertical-align",
+                    when (range.item.placeholderVerticalAlign) {
+                        PlaceholderVerticalAlign.Top,
+                        PlaceholderVerticalAlign.TextTop -> "top"
+                        PlaceholderVerticalAlign.Bottom,
+                        PlaceholderVerticalAlign.TextBottom -> "bottom"
+                        PlaceholderVerticalAlign.Center,
+                        PlaceholderVerticalAlign.TextCenter -> "middle"
+                        else -> "baseline"
+                    }
+                )
+                span.appendChild(spacer)
+                cursor = range.end
+            }
+            val visibleLimit = layoutLines.lastOrNull()?.end ?: text.length
+            if (cursor < visibleLimit) {
+                val tail = text.substring(cursor, visibleLimit).replace("\uFFFC", "")
+                if (tail.isNotEmpty()) {
+                    span.appendChild(document.createTextNode(tail))
+                }
+            }
         }
     }
 
@@ -490,15 +1039,86 @@ class DomParagraph(
     }
 }
 
+private fun trimTrailingWhitespaceOffset(text: String, start: Int, end: Int): Int {
+    var vis = end.coerceIn(start, text.length)
+    while (vis > start && (text[vis - 1] == '\n' || text[vis - 1] == ' ' || text[vis - 1] == '\t')) {
+        vis--
+    }
+    return vis
+}
+
+private fun computeIntrinsicWidths(
+    text: String,
+    style: TextStyle,
+    placeholders: List<AnnotatedString.Range<Placeholder>>,
+    density: Density,
+): Pair<Float, Float> {
+    if (placeholders.isEmpty()) {
+        val singleW = DomTextMeasurer.measureSingleLineWidth(text, style)
+        val longestWord = text.split(' ', '\n').maxByOrNull { it.length } ?: text
+        val minW = if (longestWord == text) singleW else DomTextMeasurer.measureSingleLineWidth(longestWord, style)
+        return singleW to minW
+    }
+    val fontSizePx = DomTextMeasurer.resolvedFontSizePx(style)
+    val sorted = placeholders
+        .filter { it.start in 0..text.length && it.end in it.start..text.length }
+        .sortedBy { it.start }
+    var totalMaxW = 0f
+    var lineW = 0f
+    var maxWordW = 0f
+    var wordW = 0f
+    var cursor = 0
+    fun consumePlain(slice: String) {
+        var i = 0
+        while (i < slice.length) {
+            val ch = slice[i]
+            if (ch == '\n') {
+                if (lineW > totalMaxW) totalMaxW = lineW
+                if (wordW > maxWordW) maxWordW = wordW
+                lineW = 0f
+                wordW = 0f
+                i++
+            } else if (ch == ' ' || ch == '\t') {
+                var j = i + 1
+                while (j < slice.length && (slice[j] == ' ' || slice[j] == '\t')) j++
+                val sw = DomTextMeasurer.measureSingleLineWidth(slice.substring(i, j), style)
+                lineW += sw
+                if (wordW > maxWordW) maxWordW = wordW
+                wordW = 0f
+                i = j
+            } else {
+                var j = i + 1
+                while (j < slice.length && slice[j] != '\n' && slice[j] != ' ' && slice[j] != '\t') j++
+                val ww = DomTextMeasurer.measureSingleLineWidth(slice.substring(i, j), style)
+                lineW += ww
+                wordW += ww
+                i = j
+            }
+        }
+    }
+    for (range in sorted) {
+        if (range.start < cursor) continue
+        if (range.start > cursor) consumePlain(text.substring(cursor, range.start))
+        val phW = resolveTextUnitPx(range.item.width, fontSizePx, density)
+        lineW += phW
+        if (phW > maxWordW) maxWordW = phW
+        wordW = 0f
+        cursor = range.end
+    }
+    if (cursor < text.length) consumePlain(text.substring(cursor))
+    if (lineW > totalMaxW) totalMaxW = lineW
+    if (wordW > maxWordW) maxWordW = wordW
+    return totalMaxW to maxWordW
+}
+
 class DomParagraphIntrinsics(
     val text: String,
     val style: TextStyle,
-    val density: Density
+    val density: Density,
+    val placeholders: List<AnnotatedString.Range<Placeholder>> = emptyList(),
 ) : ParagraphIntrinsics {
-    override val maxIntrinsicWidth: Float = DomTextMeasurer.measureSingleLineWidth(text, style)
-    override val minIntrinsicWidth: Float = run {
-        val longest = text.split(' ', '\n').maxByOrNull { it.length } ?: text
-        if (longest == text) maxIntrinsicWidth else DomTextMeasurer.measureSingleLineWidth(longest, style)
-    }
+    private val widths = computeIntrinsicWidths(text, style, placeholders, density)
+    override val maxIntrinsicWidth: Float = widths.first
+    override val minIntrinsicWidth: Float = widths.second
     override val hasStaleResolvedFonts: Boolean get() = false
 }

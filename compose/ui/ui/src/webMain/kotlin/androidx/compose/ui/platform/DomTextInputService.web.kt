@@ -35,6 +35,7 @@ import androidx.compose.ui.text.input.SetSelectionCommand
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.isSpecified
 import kotlinx.browser.document
 import kotlinx.browser.window
@@ -74,6 +75,7 @@ internal class DomTextInputService(
         var capturedStyle: DomTextPaintStyle? = null,
         var autocompleteToken: String? = null,
         var fieldName: String? = null,
+        var layoutDirection: LayoutDirection = LayoutDirection.Ltr,
         var needsInitialFocus: Boolean = true,
         var hasAppliedInitialSelection: Boolean = false,
         val undoStack: MutableList<String> = mutableListOf(value.text),
@@ -127,6 +129,7 @@ internal class DomTextInputService(
         density: Density?,
         autocompleteToken: String? = null,
         fieldName: String? = null,
+        layoutDirection: LayoutDirection = LayoutDirection.Ltr,
         onEditCommand: (List<EditCommand>) -> Unit,
         onImeAction: ((ImeAction) -> Unit)?,
     ) {
@@ -145,6 +148,7 @@ internal class DomTextInputService(
                 density = density,
                 autocompleteToken = autocompleteToken,
                 fieldName = fieldName,
+                layoutDirection = layoutDirection,
             )
         )
     }
@@ -158,6 +162,7 @@ internal class DomTextInputService(
         capturedStyle: DomTextPaintStyle? = session?.capturedStyle,
         autocompleteToken: String? = session?.autocompleteToken,
         fieldName: String? = session?.fieldName,
+        layoutDirection: LayoutDirection = session?.layoutDirection ?: LayoutDirection.Ltr,
     ) {
         val active = session ?: return
         if (hostElement != null) active.hostElement = hostElement
@@ -167,6 +172,7 @@ internal class DomTextInputService(
         if (capturedStyle != null) active.capturedStyle = capturedStyle
         active.autocompleteToken = autocompleteToken
         active.fieldName = fieldName
+        active.layoutDirection = layoutDirection
 
         val effectivePassword = isPassword || isPasswordKeyboard(active.imeOptions.keyboardType)
         val wantInput = active.imeOptions.singleLine || effectivePassword
@@ -826,6 +832,12 @@ internal class DomTextInputService(
     }
 
     private fun applyTextVisualStyles(el: HTMLElement, active: ActiveSession) {
+        val isRtl = active.layoutDirection == LayoutDirection.Rtl
+        if (isRtl) {
+            el.setAttribute("dir", "rtl")
+        } else {
+            el.removeAttribute("dir")
+        }
         val captured = active.capturedStyle
         if (captured != null) {
             el.style.fontFamily = captured.fontFamily
@@ -864,9 +876,12 @@ internal class DomTextInputService(
         el.style.letterSpacing = letterSpacingCss
         el.style.textAlign = when (fallback.textAlign) {
             TextAlign.Center -> "center"
-            TextAlign.End, TextAlign.Right -> "right"
+            TextAlign.Right -> "right"
+            TextAlign.Left -> "left"
+            TextAlign.End -> if (isRtl) "left" else "right"
+            TextAlign.Start -> if (isRtl) "right" else "left"
             TextAlign.Justify -> "justify"
-            else -> "left"
+            else -> if (isRtl) "right" else "left"
         }
         applyColorCss(el, if (fallback.color.isSpecified) fallback.color.toCssRgba() else null)
     }

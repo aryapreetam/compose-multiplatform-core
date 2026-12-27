@@ -49,6 +49,8 @@ internal object DomText : PlatformText {
         maxLines = maxLines,
         constraints = constraints,
         overflow = overflow,
+        placeholders = placeholders,
+        density = density,
     )
 
     override fun createParagraph(
@@ -64,6 +66,8 @@ internal object DomText : PlatformText {
             maxLines = maxLines,
             constraints = constraints,
             overflow = overflow,
+            placeholders = domIntrinsics.placeholders,
+            density = domIntrinsics.density,
         )
     }
 
@@ -75,7 +79,12 @@ internal object DomText : PlatformText {
         density: Density,
         fontFamilyResolver: FontFamily.Resolver,
         defaultLocaleList: LocaleList,
-    ): ParagraphIntrinsics = DomParagraphIntrinsics(text, style, density)
+    ): ParagraphIntrinsics = DomParagraphIntrinsics(
+        text = text,
+        style = style,
+        density = density,
+        placeholders = placeholders,
+    )
 
     override fun createFontFamilyResolver(): FontFamily.Resolver = DomFontFamilyResolver()
 
