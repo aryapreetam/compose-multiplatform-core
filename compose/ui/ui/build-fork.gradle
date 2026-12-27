@@ -147,7 +147,7 @@ androidXMultiplatform {
         }
 
         nonJvmMain {
-            dependsOn(skikoMain)
+            dependsOn(commonMain)
             dependencies {
                 // To comply with Klib resolver until https://youtrack.jetbrains.com/issue/KT-61096 is fixed
                 implementation("org.jetbrains.compose.annotation-internal:annotation:1.10.0")
@@ -164,6 +164,7 @@ androidXMultiplatform {
 
         nativeMain {
             dependsOn(nonJvmMain)
+            dependsOn(skikoMain)
         }
 
         nativeTest {
@@ -187,11 +188,16 @@ androidXMultiplatform {
         }
 
         webMain.dependencies {
+            api(project(":compose:ui:ui-skiko"))
             api(libs.kotlinXw3c)
+            implementation(libs.atomicFu)
+            implementation("org.jetbrains.androidx.navigationevent:navigationevent-compose:1.1.0")
+            implementation("androidx.lifecycle:lifecycle-viewmodel-compose:$lifecycleVersion")
+            implementation("androidx.lifecycle:lifecycle-viewmodel-savedstate:$lifecycleVersion")
         }
 
         wasmJsMain.dependencies {
-            implementation(libs.skikoWasmJs)
+            implementation(libs.kotlinStdlib)
         }
 
         // TODO: Align it with AOSP or make explicit

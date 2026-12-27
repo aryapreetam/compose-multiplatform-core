@@ -24,4 +24,4 @@ private class WebUriHandler : UriHandler {
     }
 }
 
-internal actual fun createPlatformUriHandler(): UriHandler = WebUriHandler()
+internal fun createPlatformUriHandler(): UriHandler = WebUriHandler()

@@ -17,8 +17,6 @@
 package androidx.compose.ui.window
 
 import androidx.compose.ui.ComposeUiFlags
-import androidx.compose.ui.isClearFocusOnMouseDownEnabled
-import androidx.compose.ui.platform.FONT_FALLBACK_BASE_URL
 
 /**
  * Configuration of [ComposeViewport] behavior.
@@ -37,18 +35,16 @@ class ComposeViewportConfiguration internal constructor() {
     /**
      * Base URL used to download Noto fallback fonts for unresolved glyphs.
      *
-     * The URL is concatenated directly with each fallback font's relative URL.
-     * Set this to `null` to disable automatic fallback font downloads.
-     *
-     * By default, fonts are downloaded from `fonts.gstatic.com/s/`
+     * Defaults to `null` on `Engine.DOM` so strict `default-src 'self'` CSP policies make zero
+     * external font requests.
      */
-    var fontFallbackUrl: String? = FONT_FALLBACK_BASE_URL
+    var fontFallbackUrl: String? = null
 
     /**
      * Controls whether a mouse clicks on an unfocused element clears focus.
      * It's clearing focus on mouse down by default.
      */
-    var isClearFocusOnMouseDownEnabled: Boolean = ComposeUiFlags.isClearFocusOnMouseDownEnabled
+    var isClearFocusOnMouseDownEnabled: Boolean = true
 
     /**
      * Controls whether the Compose scene handles system window insets (status bar, navigation bar,

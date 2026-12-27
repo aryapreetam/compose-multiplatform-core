@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 The Android Open Source Project
+ * Copyright 2026 Project Luta
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,17 +21,7 @@ import androidx.compose.runtime.InternalComposeApi
 import androidx.compose.ui.text.UnresolvedSymbolsRegistry
 
 /**
- * A global singleton instance of [UnresolvedSymbolsRegistry] used in the web platform
- * for managing unresolved text symbols.
- * 
- * This registry keeps track of unresolved codepoints across the application and notifies
- * registered listeners about the addition of new unresolved symbols or the installation of new fonts.
- * 
- * Marked as an internal API and intended for internal Compose library usage only.
+ * Singleton [UnresolvedSymbolsRegistry] retained for web compatibility with `ui` callers.
  */
 @InternalComposeApi
 val WebUnresolvedSymbolsRegistry = UnresolvedSymbolsRegistry()
-
-@OptIn(InternalComposeApi::class)
-internal actual fun getUnresolvedSymbolsRegistry(): UnresolvedSymbolsRegistry? =
-    WebUnresolvedSymbolsRegistry

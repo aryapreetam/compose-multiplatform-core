@@ -16,16 +16,106 @@
 
 package androidx.compose.ui.input.key
 
+import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.input.pointer.PointerKeyboardModifiers
+import androidx.compose.ui.input.pointer.isAltGraphPressed
+import androidx.compose.ui.input.pointer.isAltPressed
+import androidx.compose.ui.input.pointer.isCtrlPressed
+import androidx.compose.ui.input.pointer.isMetaPressed
+import androidx.compose.ui.input.pointer.isShiftPressed
 import org.w3c.dom.events.KeyboardEvent
 
-private fun KeyboardEvent.toInputModifiers(): PointerKeyboardModifiers {
+actual typealias NativeKeyEvent = Any
+
+internal data class InternalKeyEvent(
+    val key: Key,
+    val type: KeyEventType,
+    val codePoint: Int,
+    val modifiers: PointerKeyboardModifiers,
+    val nativeEvent: Any? = null
+)
+
+internal val KeyEvent.internal: InternalKeyEvent
+    get() = nativeKeyEvent as InternalKeyEvent
+
+actual val KeyEvent.key: Key
+    get() = internal.key
+
+actual val KeyEvent.utf16CodePoint: Int
+    get() = internal.codePoint
+
+actual val KeyEvent.type: KeyEventType
+    get() = internal.type
+
+actual val KeyEvent.isAltPressed: Boolean
+    get() = internal.modifiers.isAltPressed || internal.modifiers.isAltGraphPressed
+
+actual val KeyEvent.isCtrlPressed: Boolean
+    get() = internal.modifiers.isCtrlPressed
+
+actual val KeyEvent.isMetaPressed: Boolean
+    get() = internal.modifiers.isMetaPressed
+
+actual val KeyEvent.isShiftPressed: Boolean
+    get() = internal.modifiers.isShiftPressed
+
+@InternalComposeUiApi
+fun KeyEvent(
+    key: Key,
+    type: KeyEventType,
+    codePoint: Int = 0,
+    isCtrlPressed: Boolean = false,
+    isMetaPressed: Boolean = false,
+    isAltPressed: Boolean = false,
+    isShiftPressed: Boolean = false,
+    nativeEvent: Any? = null
+) = KeyEvent(
+    nativeKeyEvent = InternalKeyEvent(
+        key = key,
+        type = type,
+        codePoint = codePoint,
+        modifiers = PointerKeyboardModifiers(
+            isCtrlPressed = isCtrlPressed,
+            isMetaPressed = isMetaPressed,
+            isAltPressed = isAltPressed,
+            isShiftPressed = isShiftPressed
+        ),
+        nativeEvent = nativeEvent
+    )
+)
+
+internal fun KeyboardEvent.toInputModifiers(): PointerKeyboardModifiers {
     return PointerKeyboardModifiers(
         isAltPressed = altKey,
         isShiftPressed = shiftKey,
         isCtrlPressed = ctrlKey,
         isMetaPressed = metaKey
     )
+}
+
+private val codeMap = mapOf(
+    "KeyA" to Key.A, "KeyB" to Key.B, "KeyC" to Key.C, "KeyD" to Key.D, "KeyE" to Key.E,
+    "KeyF" to Key.F, "KeyG" to Key.G, "KeyH" to Key.H, "KeyI" to Key.I, "KeyJ" to Key.J,
+    "KeyK" to Key.K, "KeyL" to Key.L, "KeyM" to Key.M, "KeyN" to Key.N, "KeyO" to Key.O,
+    "KeyP" to Key.P, "KeyQ" to Key.Q, "KeyR" to Key.R, "KeyS" to Key.S, "KeyT" to Key.T,
+    "KeyU" to Key.U, "KeyV" to Key.V, "KeyW" to Key.W, "KeyX" to Key.X, "KeyY" to Key.Y, "KeyZ" to Key.Z,
+    "Digit0" to Key.Zero, "Digit1" to Key.One, "Digit2" to Key.Two, "Digit3" to Key.Three,
+    "Digit4" to Key.Four, "Digit5" to Key.Five, "Digit6" to Key.Six, "Digit7" to Key.Seven,
+    "Digit8" to Key.Eight, "Digit9" to Key.Nine,
+    "Enter" to Key.Enter, "NumpadEnter" to Key.NumPadEnter,
+    "Escape" to Key.Escape, "Backspace" to Key.Backspace, "Delete" to Key.Delete, "Tab" to Key.Tab,
+    "Space" to Key.Spacebar, " " to Key.Spacebar,
+    "Home" to Key.MoveHome, "End" to Key.MoveEnd,
+    "PageUp" to Key.PageUp, "PageDown" to Key.PageDown,
+    "ArrowLeft" to Key.DirectionLeft, "ArrowUp" to Key.DirectionUp,
+    "ArrowRight" to Key.DirectionRight, "ArrowDown" to Key.DirectionDown,
+    "a" to Key.A, "A" to Key.A, "c" to Key.C, "C" to Key.C,
+    "v" to Key.V, "V" to Key.V, "x" to Key.X, "X" to Key.X,
+    "y" to Key.Y, "Y" to Key.Y, "z" to Key.Z, "Z" to Key.Z
+)
+
+private fun KeyboardEvent.toKey(): Key {
+    return codeMap[code] ?: codeMap[key] ?: Key.Unknown
 }
 
 internal fun KeyboardEvent.toComposeEvent(): KeyEvent {
@@ -38,161 +128,12 @@ internal fun KeyboardEvent.toComposeEvent(): KeyEvent {
                 "keyup" -> KeyEventType.KeyUp
                 else -> KeyEventType.Unknown
             },
-            codePoint = if (key.firstOrNull()?.toString() == key) key.codePointAt(0) else composeKey.keyCode.toInt(),
+            codePoint = if (key.length == 1) key[0].code else composeKey.keyCode.toInt(),
             modifiers = toInputModifiers(),
             nativeEvent = this
         )
     )
 }
 
-
-// TODO Remove once it's available in common stdlib https://youtrack.jetbrains.com/issue/KT-23251
-private typealias CodePoint = Int
-
-/**
- * Converts a surrogate pair to a unicode code point.
- */
-private fun Char.Companion.toCodePoint(high: Char, low: Char): CodePoint =
-    (((high - MIN_HIGH_SURROGATE) shl 10) or (low - MIN_LOW_SURROGATE)) + 0x10000
-
-/**
- * Returns the character (Unicode code point) at the specified index.
- */
-private fun String.codePointAt(index: Int): CodePoint {
-    val high = this[index]
-    if (high.isHighSurrogate() && index + 1 < this.length) {
-        val low = this[index + 1]
-        if (low.isLowSurrogate()) {
-            return Char.toCodePoint(high, low)
-        }
-    }
-    return high.code
-}
-
-private val codeMap = mapOf(
-    "KeyA" to Key.A,
-    "KeyB" to Key.B,
-    "KeyC" to Key.C,
-    "KeyD" to Key.D,
-    "KeyE" to Key.E,
-    "KeyF" to Key.F,
-    "KeyG" to Key.G,
-    "KeyH" to Key.H,
-    "KeyI" to Key.I,
-    "KeyJ" to Key.J,
-    "KeyK" to Key.K,
-    "KeyL" to Key.L,
-    "KeyM" to Key.M,
-    "KeyN" to Key.N,
-    "KeyO" to Key.O,
-    "KeyP" to Key.P,
-    "KeyQ" to Key.Q,
-    "KeyR" to Key.R,
-    "KeyS" to Key.S,
-    "KeyT" to Key.T,
-    "KeyU" to Key.U,
-    "KeyV" to Key.V,
-    "KeyW" to Key.W,
-    "KeyX" to Key.X,
-    "KeyY" to Key.Y,
-    "KeyZ" to Key.Z,
-
-    "Digit0" to Key.Zero,
-    "Digit1" to Key.One,
-    "Digit2" to Key.Two,
-    "Digit3" to Key.Three,
-    "Digit4" to Key.Four,
-    "Digit5" to Key.Five,
-    "Digit6" to Key.Six,
-    "Digit7" to Key.Seven,
-    "Digit8" to Key.Eight,
-    "Digit9" to Key.Nine,
-
-    "Numpad0" to Key.NumPad0,
-    "Numpad1" to Key.NumPad1,
-    "Numpad2" to Key.NumPad2,
-    "Numpad3" to Key.NumPad3,
-    "Numpad4" to Key.NumPad4,
-    "Numpad5" to Key.NumPad5,
-    "Numpad6" to Key.NumPad6,
-    "Numpad7" to Key.NumPad7,
-    "Numpad8" to Key.NumPad8,
-    "Numpad9" to Key.NumPad9,
-
-    "NumpadDivide" to Key.NumPadDivide,
-    "NumpadMultiply" to Key.NumPadMultiply,
-    "NumpadSubtract" to Key.NumPadSubtract,
-    "NumpadAdd" to Key.NumPadAdd,
-    "NumpadEnter" to Key.NumPadEnter,
-    "NumpadEqual" to Key.NumPadEquals,
-    "NumpadDecimal" to Key.NumPadDot,
-
-    "NumLock" to Key.NumLock,
-
-    "Minus" to Key.Minus,
-    "Equal" to Key.Equals,
-    "Backspace" to Key.Backspace,
-    "BracketLeft" to Key.LeftBracket,
-    "BracketRight" to Key.RightBracket,
-    "Backslash" to Key.Backslash,
-    "Semicolon" to Key.Semicolon,
-    "Enter" to Key.Enter,
-    "Comma" to Key.Comma,
-    "Period" to Key.Period,
-    "Slash" to Key.Slash,
-
-    "ArrowLeft" to Key.DirectionLeft,
-    "ArrowUp" to Key.DirectionUp,
-    "ArrowRight" to Key.DirectionRight,
-    "ArrowDown" to Key.DirectionDown,
-
-    "Home" to Key.MoveHome,
-    "PageUp" to Key.PageUp,
-    "PageDown" to Key.PageDown,
-    "Delete" to Key.Delete,
-    "End" to Key.MoveEnd,
-
-    "Backquote" to Key.Grave,
-    "Tab" to Key.Tab,
-    "CapsLock" to Key.CapsLock,
-
-    "ShiftLeft" to Key.ShiftLeft,
-    "ControlLeft" to Key.CtrlLeft,
-    "AltLeft" to Key.AltLeft,
-    "MetaLeft" to Key.MetaLeft,
-
-    "ShiftRight" to Key.ShiftRight,
-    "ControlRight" to Key.CtrlRight,
-    "AltRight" to Key.AltRight,
-    "MetaRight" to Key.MetaRight,
-    "Insert" to Key.Insert,
-
-    "Escape" to Key.Escape,
-
-    "F1" to Key.F1,
-    "F2" to Key.F2,
-    "F3" to Key.F3,
-    "F4" to Key.F4,
-    "F5" to Key.F5,
-    "F6" to Key.F6,
-    "F7" to Key.F7,
-    "F8" to Key.F8,
-    "F9" to Key.F9,
-    "F10" to Key.F10,
-    "F11" to Key.F11,
-    "F12" to Key.F12,
-
-    "Space" to Key.Spacebar,
-    "Quote" to Key.Apostrophe
-)
-
-private fun KeyboardEvent.toKey(): Key {
-    // code is empty string if the actual keyboard event actually is generated by virtual keyboard
-    val keyResolved = if (code.isEmpty()) {
-        codeMap[key]
-    } else {
-        codeMap[code]
-    }
-
-    return keyResolved ?: Key.Unknown
-}
+val KeyEvent.domEventOrNull: KeyboardEvent?
+    get() = internal.nativeEvent as? KeyboardEvent?

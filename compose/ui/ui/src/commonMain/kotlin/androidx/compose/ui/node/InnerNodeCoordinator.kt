@@ -20,6 +20,7 @@ import androidx.compose.ui.ComposeUiFlags
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.graphics.Canvas
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.GraphicsLayerScope
@@ -172,11 +173,14 @@ internal class InnerNodeCoordinator(layoutNode: LayoutNode) : NodeCoordinator(la
             ?: AlignmentLine.Unspecified
     }
 
+    @OptIn(InternalComposeUiApi::class)
     override fun performDraw(canvas: Canvas, graphicsLayer: GraphicsLayer?) {
         val owner = layoutNode.requireOwner()
-        layoutNode.zSortedChildren.forEach { child ->
-            if (child.isPlaced) {
-                child.draw(canvas, graphicsLayer)
+        if (canvas.drawsChildren) {
+            layoutNode.zSortedChildren.forEach { child ->
+                if (child.isPlaced) {
+                    child.draw(canvas, graphicsLayer)
+                }
             }
         }
         if (owner.showLayoutBounds) {

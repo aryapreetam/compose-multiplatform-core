@@ -1,5 +1,6 @@
 /*
  * Copyright 2025 The Android Open Source Project
+ * Copyright 2026 Project Luta
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,261 +18,117 @@
 package androidx.compose.ui.window
 
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.ComposeUiFlags
-import kotlin.js.js
+import androidx.compose.ui.InternalComposeUiApi
+import androidx.compose.ui.platform.DomComposeOwner
+import androidx.compose.ui.platform.registerDomComposeImplementation
 import kotlinx.browser.document
+import org.w3c.dom.DocumentReadyState
 import org.w3c.dom.Element
-import org.w3c.dom.HTMLCanvasElement
 import org.w3c.dom.HTMLDivElement
 import org.w3c.dom.HTMLElement
-import org.w3c.dom.OPEN
-import org.w3c.dom.ShadowRootInit
-import org.w3c.dom.ShadowRootMode
+import org.w3c.dom.LOADING
 
 /**
- * Creates the composition in HTML canvas created in parent container identified by [viewportContainerId] id.
- * This size of canvas is adjusted with the size of the container
- *
- * @param viewportContainerId - The id of an HTML element which would host the Compose Viewport.
- * If it's null, then `<body>` will be used as a container.
- * @param configure - A lambda for Compose Viewport configuration.
- * See [ComposeViewportConfiguration] for available options.
- * @param content - The Composable content to be rendered on the `<canvas>` element.
+ * Mounts a Compose UI hierarchy inside [viewportContainerId] (or `<body>` when null) using
+ * Luta's zero-Skiko light-DOM renderer.
  */
 fun ComposeViewport(
     viewportContainerId: String? = null,
     configure: ComposeViewportConfiguration.() -> Unit = {},
-    content: @Composable () -> Unit = { }
+    content: @Composable () -> Unit = { },
 ) {
     onDomReady {
         val providedContainer = if (viewportContainerId != null) {
-            document.getElementById(viewportContainerId) ?: error("failed to find element by viewportContainerId: '$viewportContainerId'")
+            document.getElementById(viewportContainerId)
+                ?: error("failed to find element by viewportContainerId: '$viewportContainerId'")
         } else {
             document.body ?: error("failed to find <body> element")
         }
-
         ComposeViewport(providedContainer, configure, content)
     }
 }
 
+private data class ActiveViewportEntry(
+    val owner: DomComposeOwner,
+    val hostViewport: HTMLElement,
+)
+
+private val activeContainerOwners = mutableMapOf<Element, ActiveViewportEntry>()
+
+@OptIn(InternalComposeUiApi::class)
+private fun remountViewportFresh(
+    viewportContainer: Element,
+    configuration: ComposeViewportConfiguration,
+    content: @Composable () -> Unit,
+) {
+    registerDomComposeImplementation()
+    val existing = activeContainerOwners.remove(viewportContainer)
+    val restoredState = existing?.owner?.saveState()
+    existing?.owner?.dispose()
+    existing?.hostViewport?.remove()
+
+    val isBodyMount = viewportContainer === document.body
+    val hostViewport = (document.createElement("div") as HTMLDivElement).also { el ->
+        el.setAttribute("data-luta-viewport", "true")
+        if (isBodyMount) {
+            el.style.position = "fixed"
+            el.style.left = "0px"
+            el.style.top = "0px"
+            el.style.width = "100vw"
+            el.style.height = "100vh"
+        } else {
+            el.style.position = "relative"
+            el.style.width = "100%"
+            el.style.height = "100%"
+        }
+        el.style.setProperty("overflow", "clip")
+        viewportContainer.appendChild(el)
+    }
+
+    val owner = DomComposeOwner(
+        rootContainer = hostViewport,
+        initialSavedState = restoredState,
+        configuration = configuration,
+    )
+    activeContainerOwners[viewportContainer] = ActiveViewportEntry(owner, hostViewport)
+    owner.setContent(content)
+}
+
 /**
- * Creates the composition in HTML canvas created in parent container identified by [viewportContainer] Element.
- * This size of canvas is adjusted with the size of the container which must have definite dimensions.
- *
- * <container>
- *   <positioning_container>
- *     <shadow_container.shadow>
- *       <style/>
- *       <app_container>
- *         <canvas/>
- *         <a11y_container/>
- *       </app_container>
- *     </shadow_container>
- *     <interopContainer/>
- *   <positioning_container/>
- * </container>
- *
- * Note: The viewportContainer will be cleared on composition creation.
+ * Mounts a Compose UI hierarchy inside [viewportContainer] using Luta's zero-Skiko light-DOM
+ * renderer. Preserves sibling host HTML elements and supports in-place HMR state preservation.
  */
+@OptIn(InternalComposeUiApi::class)
 fun ComposeViewport(
     viewportContainer: Element,
     configure: ComposeViewportConfiguration.() -> Unit = {},
-    content: @Composable () -> Unit = { }
-) = onSkikoReady {
-
-    clearNodeChildren(viewportContainer)
-    if (!isWebGL2Supported()) {
-        // We can't do anything meaningful in this case, except showing a meaningful message.
-        // Otherwise, the app will crash with an obscure error (e.g. TypeError) like in
-        // https://youtrack.jetbrains.com/issue/CMP-10270
-        viewportContainer.appendChild(document.createTextNode(WEBGL2_NOT_SUPPORTED_MSG))
-        return@onSkikoReady
-    }
-
-    // Create a common positioning container (parent html element) for shadow and the interop containers
-    // to position at the same place - the interop container is position at 0,0 relative to the shadow.
-    // It simplifies the positioning of the interop views in the container.
-    val positioningContainer = ComposeWindow.createComposeComponent()
-    positioningContainer.style.apply {
-        position = "relative"
-        display = "block" // inline by default for custom elements; 'block' - is the default for <div>
-        width = "100%"
-        height = "100%"
-    }
-    viewportContainer.appendChild(positioningContainer)
-
-    //shadow container
-    val shadowContainer = document.createElement("div") as HTMLDivElement
-    shadowContainer.style.apply {
-        position = "relative"
-        width = "100%"
-        height = "100%"
-    }
-    positioningContainer.appendChild(shadowContainer)
-
-    //shadow
-    val shadowRoot = shadowContainer.attachShadow(ShadowRootInit(ShadowRootMode.OPEN))
-    val shadowRootStyle = document.createElement("style")
-
-    // don't style backing .compose-backing-field with opacity, see https://youtrack.jetbrains.com/projects/CMP/issues/CMP-8611
-    shadowRootStyle.textContent = """
-        :host {
-            -webkit-touch-callout: none; 
-            -webkit-user-select: none; 
-            user-select: none;
-            
-            position: relative;
-            padding: 0;
-        }
-        
-        canvas {
-               display: block;
-               width: 100%;
-               height: 100%;
-        }
-        
-       .compose-backing-field {
-            position: absolute;
-            height: calc(var(--compose-internal-web-backing-input-height) * 1px);
-            width: calc(var(--compose-internal-web-backing-input-width) * 1px);
-            left: min(var(--compose-internal-web-backing-input-left) * 1px, 100vw - var(--compose-internal-web-backing-input-width) * 1px);
-            top: min(var(--compose-internal-web-backing-input-top) * 1px, 100vh - var(--compose-internal-web-backing-input-height) * 1px);
-            
-            overflow: hidden;
-            align-content: center;
-            background: transparent;
-            border: none;
-            caret-color: transparent;
-            color: transparent;
-            font-size: 20px;
-            forced-color-adjust: none;
-            outline: none;
-            padding: 0;
-            resize: none;
-            text-shadow: none;
-            user-select: none;
-            white-space: pre;
-            z-index: -1;
-       }
-    """.trimIndent()
-    shadowRoot.appendChild(shadowRootStyle)
-
-    //app container (canvas + a11y)
-    val appContainer = document.createElement("div") as HTMLElement
-    appContainer.style.apply {
-        position = "relative"
-        width = "100%"
-        height = "100%"
-    }
-    shadowRoot.appendChild(appContainer)
-
-    //canvas
-    val canvas = document.createElement("canvas") as HTMLCanvasElement
-    canvas.setAttribute("tabindex", "0")
-    canvas.setAttribute("role", "generic")
-    canvas.setAttribute("draggable", "true")
-    canvas.style.outline = "none" // Fixes https://youtrack.jetbrains.com/issue/CMP-9040
-
-    val touchAction = buildString {
-        // Allow the browser to scroll vertically or to "refresh" when compose is not scrolling:
-        append("pan-y")
-
-        // 'pan-x' often interferes with vertical scroll in Compose - the browser steals the gesture and won't let Compose scroll.
-        // pan-x might be needed when ComposeViewport in nested in HTML ViewPager-like horizontally scrollable containers.
-        // In those cases the workaround is to forcefully modify the touch-action style property by adding pan-x.
-        // We keep it disabled by default:
-        // append(" pan-x")
-
-        if (ComposeUiFlags.isTriggerMoveEventsWhenLocationHasNotChangedEnabled) {
-            // We do it conditionally, only when 0-position-change move events are supported.
-            // Otherwise, the pointerInput handles do not receive such move events and have no chance to
-            // consume them. This lets the browser to zoom in/out (unexpectedly).
-            append(" pinch-zoom") // allow the browser to pinch-zoom when the app doesn't handle it itself
-        }
-    }
-    canvas.style.setProperty("touch-action", touchAction)
-    appContainer.appendChild(canvas)
-
-    //a11y container
+    content: @Composable () -> Unit = { },
+) {
+    registerDomComposeImplementation()
     val configuration = ComposeViewportConfiguration().apply(configure)
-    val a11yContainerElement = if (configuration.isA11YEnabled) {
-        (document.createElement("div") as HTMLDivElement).also { a11yContainer ->
-            a11yContainer.style.apply {
-                position = "absolute"
-                top = "0"
-                left = "0"
-                width = "100%"
-                height = "100%"
-            }
-            appContainer.appendChild(a11yContainer)
+    val existing = activeContainerOwners[viewportContainer]
+    if (existing != null && !existing.owner.isDisposed) {
+        // Tier-1 HMR: preserve Composition + SlotTable (`remember` and `rememberSaveable`).
+        // Tier-2 fallback: if recomposition throws, remount cleanly with SaveableStateRegistry.
+        existing.owner.onHmrRecompositionFailure = {
+            remountViewportFresh(viewportContainer, configuration, content)
         }
-    } else {
-        null
+        try {
+            existing.owner.updateContent(content)
+            return
+        } catch (_: Throwable) {
+            // Fall through to Tier-2 remount.
+        }
     }
-
-    //interop container
-    val interopContainerElement = document.createElement("div") as HTMLDivElement
-    interopContainerElement.style.apply {
-        position = "absolute"
-        top = "0"
-        left = "0"
-    }
-    positioningContainer.appendChild(interopContainerElement)
-
-    // To keep DOM focus on the canvas after Tabbing out of the interop container:
-    positioningContainer.appendChild(createHtmlFocusDecoy(canvas))
-
-    val composeWindow = ComposeWindow(
-        canvas = canvas,
-        rootNode = shadowRoot,
-        viewportContainer = viewportContainer,
-        layerRoot = appContainer,
-        interopContainerElement = interopContainerElement,
-        a11yContainerElement = a11yContainerElement,
-        content = content,
-        configuration = configuration,
-        state = DefaultWindowState(viewportContainer)
-    )
-
-    ComposeWindow.registerDisposableFor(positioningContainer) {
-        composeWindow.dispose()
-    }
+    remountViewportFresh(viewportContainer, configuration, content)
 }
 
-private fun clearNodeChildren(node: Element): Unit =
-    //language=JavaScript
-    js(
-        """
-        {
-            if (node.hasChildNodes()) node.replaceChildren();
-        }
-    """
-    )
-private const val WEBGL2_NOT_SUPPORTED_MSG = "This application requires WebGL2. " +
-    "Please ensure your browser is updated and hardware acceleration is enabled in the browser settings."
-private fun isWebGL2Supported(): Boolean =
-    js("!!document.createElement('canvas').getContext('webgl2')")
-
-/**
- * Creates a hidden focusable decoy element to be placed after the interop container in DOM order.
- *
- * When Tab is pressed on the last HTML interop element, the browser would normally
- * move focus to the address bar since no further focusable elements exist.
- * This decoy intercepts that focus and immediately redirects it to the canvas,
- * allowing Compose's focus manager to continue navigation to the next Compose element.
- */
-private fun createHtmlFocusDecoy(canvas: HTMLCanvasElement): HTMLDivElement =
-    (document.createElement("div") as HTMLDivElement).apply {
-        tabIndex = 0
-        setAttribute("aria-hidden", "true") // Usually it's an antipattern for a focusable element, but it's okay for a decoy element.
-        style.apply {
-            position = "absolute" // to remove the decoy completely out of the document layout tree
-            width = "0"
-            height = "0"
-            outline = "none"
-            setProperty("pointer-events", "none")
-        }
-        addEventListener("focus") {
-            canvas.focus()
-        }
+internal fun onDomReady(block: () -> Unit) {
+    if (document.readyState == DocumentReadyState.Companion.LOADING) {
+        document.addEventListener("DOMContentLoaded", {
+            block()
+        })
+    } else {
+        block()
     }
+}

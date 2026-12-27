@@ -89,7 +89,7 @@ androidXMultiplatform {
         }
 
         nonJvmMain {
-            dependsOn(nonAndroidMain)
+            dependsOn(commonMain)
         }
 
         nonJvmTest {
@@ -103,6 +103,13 @@ androidXMultiplatform {
 
         nativeTest {
             dependsOn(nonJvmTest)
+        }
+
+        webMain {
+            dependencies {
+                api(libs.kotlinXw3c)
+                implementation(libs.atomicFu)
+            }
         }
     }
 }

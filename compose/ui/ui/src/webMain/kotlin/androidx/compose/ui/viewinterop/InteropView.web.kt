@@ -1,5 +1,6 @@
 /*
  * Copyright 2025 The Android Open Source Project
+ * Copyright 2026 Project Luta
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,90 +18,163 @@
 package androidx.compose.ui.viewinterop
 
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.runtime.ComposeNode
+import androidx.compose.runtime.ComposeNodeLifecycleCallback
+import androidx.compose.runtime.ReusableComposeNode
+import androidx.compose.runtime.currentComposer
+import androidx.compose.runtime.currentCompositeKeyHashCode
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.UiComposable
+import androidx.compose.ui.layout.MeasurePolicy
+import androidx.compose.ui.materialize
+import androidx.compose.ui.node.ComposeUiNode.Companion.SetCompositeKeyHash
+import androidx.compose.ui.node.ComposeUiNode.Companion.SetModifier
+import androidx.compose.ui.node.ComposeUiNode.Companion.SetResolvedCompositionLocals
+import androidx.compose.ui.node.LayoutNode
+import androidx.compose.ui.platform.DefaultUiApplier
+import kotlinx.browser.document
+import org.w3c.dom.HTMLDivElement
 import org.w3c.dom.HTMLElement
 
 actual typealias InteropView = Any
+
+internal actual open class InteropViewFactoryHolder : ComposeNodeLifecycleCallback {
+    actual open fun getInteropView(): InteropView? = null
+    actual override fun onDeactivate() {}
+    actual override fun onRelease() {}
+    actual override fun onReuse() {}
+}
+
+private val InteropNoOp: Any.() -> Unit = {}
+
+private val InteropMeasurePolicy = MeasurePolicy { _, constraints ->
+    layout(constraints.minWidth, constraints.minHeight) {}
+}
+
 /**
- * Compose an [HTMLElement] of class [T] into the UI hierarchy.
- *
- * In the current implementation, the HTML element will overlay the canvas area according to the given size
- * (specified by [modifier]). The HTML element will intercept the input events in that area,
- * and Compose will not see those events.
- *
- * @param factory The block creating the [T] to be composed.
- *
- * NOTE: [T] shouldn't be leaked outside and will be managed by Compose runtime efficiently.
- * Remembering [T] externally and passing it to be returned from [factory] can (and probably will)
- * lead to hilarious bugs in case [onReset] is not `null`.
- * @param modifier The modifier to be applied to the layout.
- * @param update A callback to be invoked every time the state it reads changes.
- * Invoked once initially and then every time the state it reads changes.
- * @param onRelease A callback invoked as a signal that the [T] has exited the
- * composition forever. Use it to release resources and stop jobs associated with [T].
- * @param onReset If not null, this callback is invoked when this composable node is
- * reused in the composition instead of being recreated. Use it to reset the state of [T] to
- * some blank state. This is a function that will be executed instead of [factory] if the node
- * containing [T] was reused. If null, [T] will not be reused, a new instance of [T] will be created
- * using [factory] every time this function enters the composition.
+ * Native DOM interop holder for Luta's real-DOM engine.
+ * Mounts the caller-created [HTMLElement] directly inside its Compose [LayoutNode]'s DOM host
+ * so coordinates, clipping, rounded corners, scroll containers, opacity, and z-order relative
+ * to dialogs/popups stay strictly invariant with the Compose scene graph.
+ */
+internal class DomWebInteropViewHolder<T : HTMLElement>(
+    factory: () -> T,
+) : InteropViewFactoryHolder() {
+    val interopElement: T = factory()
+
+    val wrapperElement: HTMLDivElement = (document.createElement("div") as HTMLDivElement).also { wrapper ->
+        wrapper.setAttribute("data-luta-interop", "true")
+        wrapper.style.position = "absolute"
+        wrapper.style.left = "0px"
+        wrapper.style.top = "0px"
+        wrapper.style.width = "100%"
+        wrapper.style.height = "100%"
+        wrapper.style.setProperty("overflow", "hidden")
+        wrapper.style.setProperty("pointer-events", "auto")
+        wrapper.addEventListener("pointerdown", { e -> e.stopPropagation() })
+        wrapper.addEventListener("wheel", { e -> e.stopPropagation() })
+        interopElement.style.width = "100%"
+        interopElement.style.height = "100%"
+        interopElement.style.setProperty("pointer-events", "auto")
+        wrapper.appendChild(interopElement)
+    }
+
+    var updateBlock: (T) -> Unit = InteropNoOp
+    var releaseBlock: (T) -> Unit = InteropNoOp
+    var resetBlock: ((T) -> Unit)? = null
+    private var released: Boolean = false
+
+    fun applyUpdate(block: (T) -> Unit) {
+        updateBlock = block
+        if (!released) {
+            block(interopElement)
+        }
+    }
+
+    override fun getInteropView(): InteropView = interopElement
+
+    override fun onReuse() {
+        released = false
+        resetBlock?.invoke(interopElement)
+    }
+
+    override fun onDeactivate() {
+        wrapperElement.remove()
+    }
+
+    override fun onRelease() {
+        if (released) return
+        released = true
+        wrapperElement.remove()
+        releaseBlock(interopElement)
+    }
+}
+
+@Suppress("UNCHECKED_CAST")
+private fun <T : HTMLElement> LayoutNode.requireDomInteropHolder(): DomWebInteropViewHolder<T> =
+    checkNotNull(interopViewFactoryHolder as? DomWebInteropViewHolder<T>)
+
+/**
+ * Composes an [HTMLElement] directly into its Compose [LayoutNode]'s DOM host.
  */
 @Composable
+@UiComposable
 fun <T : HTMLElement> HtmlElementView(
     factory: () -> T,
     modifier: Modifier = Modifier,
-    update: (T) -> Unit = NoOp,
-    onRelease: (T) -> Unit = NoOp,
+    update: (T) -> Unit = InteropNoOp,
+    onRelease: (T) -> Unit = InteropNoOp,
     onReset: ((T) -> Unit)? = null,
 ) {
-    val interopContainer = LocalInteropContainer.current
+    val compositeKeyHashCode = currentCompositeKeyHashCode
+    val materializedModifier = currentComposer.materialize(modifier)
+    val compositionLocalMap = currentComposer.currentCompositionLocalMap
 
-    InteropView(
-        factory = { compositeKeyHash ->
-            WebInteropViewHolder(
-                factory,
-                interopContainer,
-                compositeKeyHash
-            )
-        },
-        modifier.focusInteropModifier(),
-        onReset,
-        onRelease,
-        update = {
-            update(it)
+    val nodeFactory: () -> LayoutNode = {
+        val holder = DomWebInteropViewHolder(factory)
+        LayoutNode().apply {
+            interopViewFactoryHolder = holder
+            measurePolicy = InteropMeasurePolicy
         }
-    )
+    }
+
+    if (onReset == null) {
+        ComposeNode<LayoutNode, DefaultUiApplier>(
+            factory = nodeFactory,
+            update = {
+                set(compositionLocalMap, SetResolvedCompositionLocals)
+                set(materializedModifier, SetModifier)
+                set(compositeKeyHashCode.hashCode(), SetCompositeKeyHash)
+                set(onRelease) { requireDomInteropHolder<T>().releaseBlock = it }
+                set(update) { requireDomInteropHolder<T>().applyUpdate(it) }
+            }
+        )
+    } else {
+        ReusableComposeNode<LayoutNode, DefaultUiApplier>(
+            factory = nodeFactory,
+            update = {
+                set(compositionLocalMap, SetResolvedCompositionLocals)
+                set(materializedModifier, SetModifier)
+                set(compositeKeyHashCode.hashCode(), SetCompositeKeyHash)
+                set(onReset) { requireDomInteropHolder<T>().resetBlock = it }
+                set(onRelease) { requireDomInteropHolder<T>().releaseBlock = it }
+                set(update) { requireDomInteropHolder<T>().applyUpdate(it) }
+            }
+        )
+    }
 }
-/**
- * Compose an [HTMLElement] of class [T] into the UI hierarchy.
- *
- * In the current implementation, the HTML element will overlay the canvas area according to the given size
- * (specified by [modifier]). The HTML element will intercept the input events in that area,
- * and Compose will not see those events.
- *
- * @param factory The block creating the [T] to be composed.
- *
- * NOTE: [T] shouldn't be leaked outside and will be managed by Compose runtime efficiently.
- * Remembering [T] externally and passing it to be returned from [factory] can (and probably will)
- * lead to hilarious bugs in case [onReset] is not `null`.
- * @param modifier The modifier to be applied to the layout.
- * @param update A callback to be invoked every time the state it reads changes.
- * Invoked once initially and then every time the state it reads changes.
- * @param onRelease A callback invoked as a signal that the [T] has exited the
- * composition forever. Use it to release resources and stop jobs associated with [T].
- * @param onReset If not null, this callback is invoked when this composable node is
- * reused in the composition instead of being recreated. Use it to reset the state of [T] to
- * some blank state. This is a function that will be executed instead of [factory] if the node
- * containing [T] was reused. If null, [T] will not be reused, a new instance of [T] will be created
- * using [factory] every time this function enters the composition.
- */
-@Deprecated("Use HtmlElementView instead", replaceWith = ReplaceWith("HtmlElementView(factory, modifier, update, onRelease, onReset)"))
+
+@Deprecated(
+    "Use HtmlElementView instead",
+    replaceWith = ReplaceWith("HtmlElementView(factory, modifier, update, onRelease, onReset)"),
+)
 @Composable
+@UiComposable
 fun <T : HTMLElement> WebElementView(
     factory: () -> T,
     modifier: Modifier = Modifier,
-    update: (T) -> Unit = NoOp,
-    onRelease: (T) -> Unit = NoOp,
+    update: (T) -> Unit = InteropNoOp,
+    onRelease: (T) -> Unit = InteropNoOp,
     onReset: ((T) -> Unit)? = null,
 ) {
     HtmlElementView(
@@ -112,4 +186,4 @@ fun <T : HTMLElement> WebElementView(
     )
 }
 
-internal actual class InteropViewGroup(val htmlElement: HTMLElement)
+internal class InteropViewGroup(val htmlElement: HTMLElement)

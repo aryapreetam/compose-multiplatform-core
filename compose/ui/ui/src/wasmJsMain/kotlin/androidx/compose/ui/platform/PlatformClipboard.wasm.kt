@@ -116,6 +116,8 @@ internal actual fun createPlatformClipboardManager(): ClipboardManager = WasmPla
 
 internal actual fun createPlatformClipboard(): Clipboard = WasmPlatformClipboard()
 
+internal actual fun createPlainTextClipEntry(text: String): ClipEntry = ClipEntry.withPlainText(text)
+
 actual class ClipEntry
 @ExperimentalComposeUiApi
 constructor(

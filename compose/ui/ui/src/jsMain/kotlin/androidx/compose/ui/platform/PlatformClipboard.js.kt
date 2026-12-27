@@ -113,6 +113,8 @@ internal actual fun createPlatformClipboardManager(): ClipboardManager = JsPlatf
 
 internal actual fun createPlatformClipboard(): Clipboard = JsPlatformClipboard()
 
+internal actual fun createPlainTextClipEntry(text: String): ClipEntry = ClipEntry.withPlainText(text)
+
 actual class ClipEntry
 @ExperimentalComposeUiApi
 constructor(

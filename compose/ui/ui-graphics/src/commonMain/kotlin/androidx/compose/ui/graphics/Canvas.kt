@@ -16,6 +16,7 @@
 
 package androidx.compose.ui.graphics
 
+import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.internal.JvmDefaultWithCompatibility
@@ -152,6 +153,17 @@ public fun Canvas.scale(sx: Float, sy: Float = sx, pivotX: Float, pivotY: Float)
 
 @JvmDefaultWithCompatibility
 public interface Canvas {
+
+    /**
+     * Indicates whether this canvas expects children of a LayoutNode to be drawn recursively
+     * during the node's draw pass.
+     *
+     * Raster-backed canvases (Skia, Android) return `true`.
+     * DOM-backed canvases return `false` because each LayoutNode maps to an independent DOM node.
+     */
+    @InternalComposeUiApi
+    public val drawsChildren: Boolean
+        get() = true
 
     /**
      * Saves a copy of the current transform and clip on the save stack.

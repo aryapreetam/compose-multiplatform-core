@@ -27,6 +27,15 @@ import org.w3c.files.Blob
 
 actual typealias NativeClipboard = W3CTemporaryClipboard
 
+actual class ClipMetadata private constructor()
+
+@Suppress("DEPRECATION")
+internal expect fun createPlatformClipboardManager(): ClipboardManager
+
+internal expect fun createPlatformClipboard(): Clipboard
+
+internal expect fun createPlainTextClipEntry(text: String): ClipEntry
+
 // clipboard.read(), clipboard.write(), ClipboardItem are not available in FF < 127 versions
 // https://developer.mozilla.org/en-US/docs/Web/API/Clipboard/read#browser_compatibility
 // https://developer.mozilla.org/en-US/docs/Web/API/Clipboard/write#browser_compatibility
