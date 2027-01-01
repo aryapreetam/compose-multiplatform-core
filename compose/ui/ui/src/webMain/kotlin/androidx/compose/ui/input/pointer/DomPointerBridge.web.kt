@@ -87,11 +87,15 @@ internal object DomPointerBridge {
         }, 650)
     }
 
-    fun bindNodeClick(element: HTMLElement, onClick: () -> Unit) {
+    fun bindNodeClick(element: HTMLElement, onClick: (org.w3c.dom.events.Event) -> Unit) {
         element.style.cursor = "pointer"
         element.onclick = { event ->
-            onClick()
+            onClick(event)
         }
+    }
+
+    fun unbindNodeClick(element: HTMLElement) {
+        element.onclick = null
     }
 
     fun bindContinuousDrag(

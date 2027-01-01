@@ -48,12 +48,43 @@ internal class DomFocusController(
     private val inputModeManager: InputModeManager,
     private val focusOwnerProvider: () -> FocusOwner,
     private val activeEditableRootProvider: () -> Any?,
+    private val nodeDomMap: Map<androidx.compose.ui.node.LayoutNode, HTMLElement>,
+    private val isBlockedByTopModal: () -> Boolean,
     private val drainEndApplyChanges: () -> Unit,
     private val onRequestLayoutPass: () -> Unit,
     private val onEscapeBack: () -> Boolean,
 ) : PlatformFocusOwner {
 
-    override fun requestOwnerFocus(focusDirection: FocusDirection?, previouslyFocusedRect: Rect?): Boolean = true
+    private var lastSyncedFocusTarget: Any? = null
+
+    override fun requestOwnerFocus(focusDirection: FocusDirection?, previouslyFocusedRect: Rect?): Boolean {
+        syncDomFocusToComposeFocus(force = true)
+        return true
+    }
+
+    fun syncDomFocusToComposeFocus(force: Boolean = false) {
+        if (isBlockedByTopModal()) return
+        if (domTextInputService.hasActiveElement()) return
+        val currentActive = document.activeElement
+        if (currentActive != null && currentActive.getAttribute("data-luta-ime") == "true") return
+        val focusTarget = focusOwnerProvider().activeFocusTargetNode
+        if (!force && focusTarget === lastSyncedFocusTarget) return
+        lastSyncedFocusTarget = focusTarget
+        if (focusTarget == null || !focusTarget.node.isAttached) return
+        val layoutNode = runCatching { focusTarget.requireLayoutNode() }.getOrNull() ?: return
+        val interop = layoutNode.interopViewFactoryHolder as? DomWebInteropViewHolder<*>
+        if (interop != null) {
+            if (currentActive != null && interop.wrapperElement.contains(currentActive)) return
+            queryVisibleFocusables(interop.wrapperElement).firstOrNull()?.let { focusElementWithoutScroll(it) }
+            return
+        }
+        val targetEl = nodeDomMap[layoutNode] ?: return
+        if (currentActive === targetEl) return
+        if (!targetEl.hasAttribute("tabindex") && targetEl.tagName.lowercase() != "button") {
+            targetEl.tabIndex = -1
+        }
+        focusElementWithoutScroll(targetEl)
+    }
 
     override fun clearOwnerFocus() {
         domTextInputService.blurIme()
@@ -125,21 +156,36 @@ internal class DomFocusController(
             drainEndApplyChanges()
             val focusOwner = focusOwnerProvider()
             val composeEvent = ke.toComposeEvent()
+            if (composeEvent.type == KeyEventType.KeyDown && isKeyboardNavKey(composeEvent.key)) {
+                inputModeManager.requestInputMode(InputMode.Keyboard)
+            }
             var consumed = focusOwner.dispatchKeyEvent(composeEvent)
             if (!consumed && composeEvent.type == KeyEventType.KeyDown) {
                 consumed = when (composeEvent.key) {
                     Key.Tab -> handleTabTraversal(focusOwner, reverse = composeEvent.isShiftPressed)
                     Key.Escape -> onEscapeBack()
+                    Key.DirectionDown -> focusOwner.moveFocus(FocusDirection.Down)
+                    Key.DirectionUp -> focusOwner.moveFocus(FocusDirection.Up)
+                    Key.DirectionLeft -> focusOwner.moveFocus(FocusDirection.Left)
+                    Key.DirectionRight -> focusOwner.moveFocus(FocusDirection.Right)
                     else -> false
                 }
             }
             Snapshot.sendApplyNotifications()
             drainEndApplyChanges()
+            syncDomFocusToComposeFocus(force = true)
             onRequestLayoutPass()
             consumed
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            reportDomEngineError("DomFocusController.handleKeyEvent", t)
             false
         }
+    }
+
+    private fun isKeyboardNavKey(key: Key): Boolean = when (key) {
+        Key.Tab, Key.DirectionUp, Key.DirectionDown, Key.DirectionLeft, Key.DirectionRight,
+        Key.MoveHome, Key.MoveEnd, Key.PageUp, Key.PageDown, Key.Enter, Key.Spacebar -> true
+        else -> false
     }
 
     private fun handleTabTraversal(focusOwner: FocusOwner, reverse: Boolean): Boolean {
@@ -171,6 +217,8 @@ internal class DomFocusController(
                 }
             } else if (domTextInputService.isImeElement(document.activeElement)) {
                 domTextInputService.blurIme()
+            } else {
+                syncDomFocusToComposeFocus()
             }
         }
         return moved || nextFocusNode !== prevFocusNode
@@ -195,6 +243,13 @@ private fun isElementVisibleJs(el: HTMLElement): Boolean = js(
         var st = getComputedStyle(el);
         if (st.display === 'none' || st.visibility === 'hidden') return false;
         return el.getClientRects().length > 0;
+    })()"""
+)
+
+@Suppress("OPT_IN_USAGE")
+private fun focusElementWithoutScroll(el: HTMLElement): Unit = js(
+    """(function() {
+        try { el.focus({ preventScroll: true }); } catch (_) { try { el.focus(); } catch (__) {} }
     })()"""
 )
 

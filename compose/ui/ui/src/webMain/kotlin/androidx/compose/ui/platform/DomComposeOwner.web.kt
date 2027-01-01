@@ -41,6 +41,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.LocalSystemTheme
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.SessionMutex
 import androidx.compose.ui.SystemTheme
 import androidx.compose.ui.autofill.Autofill
@@ -57,6 +58,7 @@ import androidx.compose.ui.graphics.DomCanvas
 import androidx.compose.ui.graphics.DomDevDiagnostics
 import androidx.compose.ui.graphics.DomTextPaintStyle
 import androidx.compose.ui.graphics.GraphicsContext
+import androidx.compose.ui.graphics.Matrix
 import androidx.compose.ui.graphics.XorDstOverCircle
 import androidx.compose.ui.graphics.layer.DomGraphicsContext
 import androidx.compose.ui.graphics.layer.GraphicsLayer
@@ -103,6 +105,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.DomWebInteropViewHolder
 import androidx.compose.ui.viewinterop.InteropView
 import androidx.compose.ui.window.ComposeViewportConfiguration
+import androidx.compose.ui.window.RootScrollObserver
+import androidx.compose.ui.window.WithNestedScrollObserver
 import androidx.lifecycle.HasDefaultViewModelProviderFactory
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -142,6 +146,33 @@ import org.w3c.dom.events.KeyboardEvent
 
 private val LocalLutaHmrGeneration = staticCompositionLocalOf { 0 }
 
+/**
+ * LIFO stack of active modal/focusable [DomComposeOwner] overlays so keyboard (`Tab`/`Escape`)
+ * and background pointer hover stay strictly isolated to the topmost modal overlay.
+ */
+internal object DomModalOverlayStack {
+    private val activeModals = mutableListOf<DomComposeOwner>()
+
+    fun push(owner: DomComposeOwner) {
+        activeModals.remove(owner)
+        activeModals.add(owner)
+    }
+
+    fun pop(owner: DomComposeOwner) {
+        activeModals.remove(owner)
+    }
+
+    fun isBlockedByTopModal(owner: DomComposeOwner): Boolean =
+        activeModals.isNotEmpty() && activeModals.last() !== owner
+}
+
+internal fun reportDomEngineError(context: String, error: Throwable) {
+    logDomEngineErrorJs("[luta] $context failed: ${error.message ?: error}")
+    if (isLutaStrictErrorsEnabledJs()) {
+        throw error
+    }
+}
+
 @OptIn(InternalComposeUiApi::class, ExperimentalComposeUiApi::class)
 internal class DomComposeOwner(
     val rootContainer: HTMLElement,
@@ -150,13 +181,22 @@ internal class DomComposeOwner(
     val initialSavedState: Map<String, List<Any?>>? = null,
     val configuration: ComposeViewportConfiguration = ComposeViewportConfiguration(),
     val initialLayoutDirection: LayoutDirection? = null,
+    val isBodyMount: Boolean = false,
+    val isModalOverlay: Boolean = false,
+    val onEscapeBackFallback: (() -> Boolean)? = null,
 ) : Owner {
     private val runtimeRegistered: Unit = registerDomComposeImplementation()
+    private val shouldTrackWindowInsets: Boolean =
+        !isPopup && (
+            configuration.enableBrowserWindowInsets ||
+                (!configuration.enableBrowserWindowInsetsExplicitlySet && isBodyMount && (hasViewportFitCoverMetaJs() || isStandalonePwaDisplayJs()))
+            )
     private val insetsManager: WebWindowInsetsManager? =
-        if (!isPopup && configuration.enableBrowserWindowInsets) {
+        if (shouldTrackWindowInsets) {
             WebWindowInsetsManager(
                 densityProvider = { density },
                 canvas = rootContainer,
+                enableVirtualKeyboardOverlay = configuration.enableBrowserWindowInsets,
                 onInsetsChanged = {
                     Snapshot.sendApplyNotifications()
                     requestLayoutPass()
@@ -186,13 +226,30 @@ internal class DomComposeOwner(
     override val rootForTest: RootForTest
         get() = error("RootForTest is not supported in DomComposeOwner")
 
-    override val hapticFeedBack: HapticFeedback = object : HapticFeedback {
-        override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {}
-    }
+    override val hapticFeedBack: HapticFeedback =
+        if (isVibrationSupported()) {
+            WebHapticFeedback()
+        } else {
+            object : HapticFeedback {
+                override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {}
+            }
+        }
 
+    private val inputModeState = mutableStateOf(InputMode.Touch)
     override val inputModeManager: InputModeManager = object : InputModeManager {
-        override val inputMode: InputMode = InputMode.Touch
-        override fun requestInputMode(inputMode: InputMode): Boolean = true
+        override val inputMode: InputMode get() = inputModeState.value
+        override fun requestInputMode(inputMode: InputMode): Boolean {
+            if (inputModeState.value != inputMode) {
+                inputModeState.value = inputMode
+                rootContainer.setAttribute(
+                    "data-luta-input-mode",
+                    if (inputMode == InputMode.Keyboard) "keyboard" else "touch",
+                )
+                Snapshot.sendApplyNotifications()
+                requestLayoutPass()
+            }
+            return true
+        }
     }
 
     override val clipboard: Clipboard = createPlatformClipboard()
@@ -238,7 +295,10 @@ internal class DomComposeOwner(
     }
 
     override val graphicsContext: GraphicsContext = DomGraphicsContext()
-    override val textToolbar: TextToolbar = WebTextToolbar()
+    private val webTextToolbar = WebTextToolbar()
+    override val textToolbar: TextToolbar get() = webTextToolbar
+    private var textToolbarHostEl: HTMLElement? = null
+    private var lastRenderedToolbarMenu: WebTextToolbar.TextToolbarMenu? = null
 
     @Suppress("DEPRECATION")
     override val autofillTree: AutofillTree = AutofillTree()
@@ -296,6 +356,10 @@ internal class DomComposeOwner(
     override val semanticsOwner: SemanticsOwner =
         SemanticsOwner(root, EmptySemanticsModifier(), _layoutNodes)
 
+    private val nodeDomMap = mutableMapOf<LayoutNode, HTMLElement>()
+    private val nodeStateMap = mutableMapOf<LayoutNode, NodeDomState>()
+    private val shadowDomMap = mutableMapOf<LayoutNode, HTMLElement>()
+
     private var backNavigationInput: WebBackNavigationEventInput? = null
     private val focusController: DomFocusController = DomFocusController(
         rootContainer = rootContainer,
@@ -303,9 +367,14 @@ internal class DomComposeOwner(
         inputModeManager = inputModeManager,
         focusOwnerProvider = { focusOwner },
         activeEditableRootProvider = { activeEditableRootNode },
+        nodeDomMap = nodeDomMap,
+        isBlockedByTopModal = { DomModalOverlayStack.isBlockedByTopModal(this) },
         drainEndApplyChanges = { drainEndApplyChangesListeners() },
         onRequestLayoutPass = { requestLayoutPass() },
-        onEscapeBack = { backNavigationInput?.dispatchEscapeBack() == true },
+        onEscapeBack = {
+            (backNavigationInput?.dispatchEscapeBack() == true) ||
+                (onEscapeBackFallback?.invoke() == true)
+        },
     )
     override val focusOwner: FocusOwner = FocusOwnerImpl(focusController, this)
 
@@ -314,21 +383,46 @@ internal class DomComposeOwner(
     }
     override val windowInfo: WindowInfo get() = windowInfoImpl
 
-    private fun syncWindowInfoSize(): Pair<Int, Int> {
-        val w = (if (!isPopup && rootContainer.clientWidth > 0) rootContainer.clientWidth else window.innerWidth).coerceAtLeast(0)
-        val h = (if (!isPopup && rootContainer.clientHeight > 0) rootContainer.clientHeight else window.innerHeight).coerceAtLeast(0)
+    private var viewportSizeDirty: Boolean = true
+    private var cachedViewportW: Int = 0
+    private var cachedViewportH: Int = 0
+
+    private fun syncWindowInfoSize(forceRead: Boolean = false): Pair<Int, Int> {
+        if (!forceRead && !viewportSizeDirty && !isPopup && cachedViewportW > 0 && cachedViewportH > 0) {
+            return cachedViewportW to cachedViewportH
+        }
+        viewportSizeDirty = false
+        val winW = window.innerWidth.coerceAtLeast(0)
+        val winH = window.innerHeight.coerceAtLeast(0)
+        val rawW = if (!isPopup && rootContainer.clientWidth > 0) rootContainer.clientWidth else winW
+        val rawH = if (!isPopup && rootContainer.clientHeight > 0) rootContainer.clientHeight else winH
+        val w = if (isBodyMount && winW > 0) minOf(rawW, winW) else rawW.coerceAtLeast(0)
+        val h = if (isBodyMount && winH > 0) minOf(rawH, winH) else rawH.coerceAtLeast(0)
+        cachedViewportW = w
+        cachedViewportH = h
         val nextSize = IntSize(w, h)
         if (windowInfoImpl.containerSize != nextSize) {
             windowInfoImpl.containerSize = nextSize
             windowInfoImpl.containerDpSize = with(density) {
                 DpSize(w.toDp(), h.toDp())
             }
+            fullTreeSyncRequired = true
+            needsMeasurePass = true
         }
         return w to h
     }
 
     override val retainedValuesStore: RetainedValuesStore = ForgetfulRetainedValuesStore
-    override val rectManager: RectManager = RectManager()
+    override val rectManager: RectManager = RectManager(_layoutNodes)
+    private val identityMatrix = Matrix()
+    private val rootScrollObserver = RootScrollObserver()
+    private var keepScreenOnCount: Int = 0
+    private var hasDismissedSplash: Boolean = false
+    private val reducedMotionState = mutableStateOf(detectReducedMotion())
+    private val motionDurationScale = object : MotionDurationScale {
+        override val scaleFactor: Float
+            get() = if (reducedMotionState.value) 0f else 1f
+    }
 
     @Suppress("DEPRECATION")
     override val fontLoader: Font.ResourceLoader = object : Font.ResourceLoader {
@@ -347,7 +441,7 @@ internal class DomComposeOwner(
     override val modifierLocalManager: ModifierLocalManager = ModifierLocalManager(this)
 
     private val coroutineJob = Job()
-    override val coroutineContext: CoroutineContext = Dispatchers.Main + coroutineJob + DomFrameClock
+    override val coroutineContext: CoroutineContext = Dispatchers.Main + coroutineJob + DomFrameClock + motionDurationScale
     private val coroutineScope = CoroutineScope(coroutineContext)
 
     override val dragAndDropManager: DragAndDropManager = object : DragAndDropManager {
@@ -368,19 +462,17 @@ internal class DomComposeOwner(
         override fun isInterestedTarget(target: DragAndDropTarget): Boolean = false
     }
 
-    override val measureIteration: Long get() = 1L
+    override val measureIteration: Long get() = measureAndLayoutDelegate.measureIteration
 
     override val viewConfiguration: ViewConfiguration = object : ViewConfiguration {
         override val longPressTimeoutMillis: Long get() = 500L
         override val doubleTapTimeoutMillis: Long get() = 300L
         override val doubleTapMinTimeMillis: Long get() = 40L
-        override val touchSlop: Float get() = 18f
+        override val touchSlop: Float get() = with(density) { 8.dp.toPx() }
+        override val maximumFlingVelocity: Float get() = with(density) { 8000.dp.toPx() }
         override val minimumTouchTargetSize: DpSize get() = DpSize(48.dp, 48.dp)
     }
 
-    private val nodeDomMap = mutableMapOf<LayoutNode, HTMLElement>()
-    private val nodeStateMap = mutableMapOf<LayoutNode, NodeDomState>()
-    private val shadowDomMap = mutableMapOf<LayoutNode, HTMLElement>()
     private val drawContext = DomLayerDrawContext()
     internal var windowOffset: IntOffset = IntOffset.Zero
     private var semanticsGeneration: Int = 0
@@ -433,31 +525,75 @@ internal class DomComposeOwner(
     var isDisposed: Boolean = false
         private set
     var onHmrRecompositionFailure: (() -> Unit)? = null
-    private var isLayoutPassScheduled = false
     private var isSyncingDom = false
+    private var fullTreeSyncRequired = true
+    private var needsMeasurePass = true
+    private var passNodesVisited = 0
+    private var passNodesRedrawn = 0
     private var unregisterFontLoadedListener: (() -> Unit)? = null
-    private var detachPointerEvents: (() -> Unit)? = null
+    private var pointerController: DomPointerEventController? = null
     private var disconnectDirObserver: (() -> Unit)? = null
+    private var disconnectResizeObserver: (() -> Unit)? = null
+    private var disconnectVisualViewportListeners: (() -> Unit)? = null
     private var lastPointerUpTimestamp: Double = 0.0
     private val onCommitAffectingDraw: (LayoutNode) -> Unit = { node ->
         nodeStateMap[node]?.drawDirty = true
+        markSubtreeDirty(node)
         requestLayoutPass()
+    }
+
+    private fun markSubtreeDirty(node: LayoutNode?) {
+        var curr = node
+        while (curr != null) {
+            val st = nodeStateMap[curr]
+            if (st != null) {
+                if (st.subtreeDirty) {
+                    var parent = curr.parent
+                    while (parent != null) {
+                        val pst = nodeStateMap[parent]
+                        if (pst != null && !pst.subtreeDirty) {
+                            pst.subtreeDirty = true
+                        }
+                        parent = parent.parent
+                    }
+                    return
+                }
+                st.subtreeDirty = true
+            }
+            curr = curr.parent
+        }
+    }
+
+    private fun markNodeLayoutDirty(node: LayoutNode?) {
+        needsMeasurePass = true
+        if (node == null) return
+        nodeStateMap[node]?.layoutDirty = true
+        markSubtreeDirty(node)
     }
 
     private var onResizeListener: ((Event) -> Unit)? = null
     private var onWindowFocusListener: ((Event) -> Unit)? = null
     private var onWindowBlurListener: ((Event) -> Unit)? = null
+    private var onVisibilityChangeListener: ((Event) -> Unit)? = null
+    private var onPageHideListener: ((Event) -> Unit)? = null
+    private var onPageShowListener: ((Event) -> Unit)? = null
     private var onKeyListener: ((Event) -> Unit)? = null
     private var onCopyCaptureListener: ((Event) -> Unit)? = null
     private var darkModeMediaQuery: MediaQueryList? = null
     private var onDarkModeChangeListener: ((Event) -> Unit)? = null
+    private var reducedMotionMediaQuery: MediaQueryList? = null
+    private var onReducedMotionChangeListener: ((Event) -> Unit)? = null
     private val systemThemeState = mutableStateOf(detectSystemTheme())
 
     init {
         ensureBaseDomStyles()
+        if (isModalOverlay) {
+            DomModalOverlayStack.push(this)
+        }
         snapshotObserver.startObserving()
         // Keep physical CSS Flexbox/Grid/Absolute coordinates invariant even when <html dir="rtl">.
         rootContainer.style.setProperty("direction", "ltr")
+        rootContainer.setAttribute("data-luta-input-mode", "touch")
         root.layoutDirection = layoutDirection
         root.modifier = Modifier
             .then(focusOwner.modifier)
@@ -474,6 +610,7 @@ internal class DomComposeOwner(
                     if (layoutDirectionState.value != nextDir) {
                         layoutDirectionState.value = nextDir
                         root.layoutDirection = nextDir
+                        fullTreeSyncRequired = true
                         Snapshot.sendApplyNotifications()
                         requestLayoutPass()
                     }
@@ -490,21 +627,31 @@ internal class DomComposeOwner(
             domArchitectureComponentsOwner.navigationEventDispatcher.addInput(backInput)
         }
 
-        syncWindowInfoSize()
-        val onResize: (Event) -> Unit = {
-            syncWindowInfoSize()
+        syncWindowInfoSize(forceRead = true)
+        val handleViewportChange: () -> Unit = {
+            viewportSizeDirty = true
+            needsMeasurePass = true
+            syncWindowInfoSize(forceRead = true)
             insetsManager?.onCanvasResized(rootContainer)
             Snapshot.sendApplyNotifications()
             requestLayoutPass()
         }
+        val onResize: (Event) -> Unit = { handleViewportChange() }
         onResizeListener = onResize
         window.addEventListener("resize", onResize)
+        if (!isPopup) {
+            disconnectResizeObserver = observeElementResizeJs(rootContainer) { handleViewportChange() }
+            disconnectVisualViewportListeners = observeVisualViewportJs { handleViewportChange() }
+        }
 
         val onWinFocus: (Event) -> Unit = {
             if (!windowInfoImpl.isWindowFocused) {
                 windowInfoImpl.isWindowFocused = true
                 Snapshot.sendApplyNotifications()
                 requestLayoutPass()
+            }
+            if (isDocumentVisibleJs() && domArchitectureComponentsOwner.registry.currentState != Lifecycle.State.DESTROYED) {
+                domArchitectureComponentsOwner.registry.currentState = Lifecycle.State.RESUMED
             }
         }
         val onWinBlur: (Event) -> Unit = {
@@ -513,33 +660,92 @@ internal class DomComposeOwner(
                 Snapshot.sendApplyNotifications()
                 requestLayoutPass()
             }
+            if (isDocumentVisibleJs() && domArchitectureComponentsOwner.registry.currentState == Lifecycle.State.RESUMED) {
+                domArchitectureComponentsOwner.registry.currentState = Lifecycle.State.STARTED
+            }
+        }
+        val onVisibilityChange: (Event) -> Unit = {
+            if (domArchitectureComponentsOwner.registry.currentState != Lifecycle.State.DESTROYED) {
+                if (isDocumentVisibleJs()) {
+                    domArchitectureComponentsOwner.registry.currentState = Lifecycle.State.RESUMED
+                    handleViewportChange()
+                } else {
+                    domArchitectureComponentsOwner.registry.currentState = Lifecycle.State.CREATED
+                }
+            }
+        }
+        val onPageHide: (Event) -> Unit = {
+            if (domArchitectureComponentsOwner.registry.currentState != Lifecycle.State.DESTROYED) {
+                domArchitectureComponentsOwner.registry.currentState = Lifecycle.State.CREATED
+            }
+        }
+        val onPageShow: (Event) -> Unit = {
+            if (domArchitectureComponentsOwner.registry.currentState != Lifecycle.State.DESTROYED) {
+                domArchitectureComponentsOwner.registry.currentState = Lifecycle.State.RESUMED
+                handleViewportChange()
+            }
         }
         onWindowFocusListener = onWinFocus
         onWindowBlurListener = onWinBlur
+        onVisibilityChangeListener = onVisibilityChange
+        onPageHideListener = onPageHide
+        onPageShowListener = onPageShow
         window.addEventListener("focus", onWinFocus)
         window.addEventListener("blur", onWinBlur)
+        document.addEventListener("visibilitychange", onVisibilityChange)
+        window.addEventListener("pagehide", onPageHide)
+        window.addEventListener("pageshow", onPageShow)
 
         setupSystemThemeObserver()
-        detachPointerEvents = attachDomPointerEvents(
+        setupReducedMotionObserver()
+        pointerController = attachDomPointerEvents(
             rootContainer = rootContainer,
             domTextInputService = domTextInputService,
             pointerInputEventProcessor = pointerInputEventProcessor,
+            inputModeManager = inputModeManager,
+            rootScrollObserver = rootScrollObserver,
+            isBlockedByTopModal = { DomModalOverlayStack.isBlockedByTopModal(this) },
+            isClearFocusOnMouseDownEnabled = { configuration.isClearFocusOnMouseDownEnabled },
+            onClearFocusOnOutsidePress = { targetEl ->
+                val activeRootEl = activeEditableRootNode?.let { nodeDomMap[it] }
+                val isInsideActiveEditable = activeRootEl != null && targetEl != null && activeRootEl.contains(targetEl)
+                val isClickableTarget = targetEl?.closest("button, [data-luta-clickable='true'], [role='textbox'], [data-luta-ime='true']") != null
+                if (!isInsideActiveEditable && !isClickableTarget && focusOwner.activeFocusTargetNode != null) {
+                    focusOwner.clearFocus(force = false)
+                    Snapshot.sendApplyNotifications()
+                    drainEndApplyChangesListeners()
+                    requestLayoutPass()
+                }
+            },
             activeEditableRootNode = { activeEditableRootNode },
             nodeDomMap = nodeDomMap,
+            onTouchLifecycleResume = {
+                if (domArchitectureComponentsOwner.registry.currentState != Lifecycle.State.DESTROYED &&
+                    domArchitectureComponentsOwner.registry.currentState != Lifecycle.State.RESUMED
+                ) {
+                    domArchitectureComponentsOwner.registry.currentState = Lifecycle.State.RESUMED
+                }
+            },
             onPointerUpTimestamp = { ts -> lastPointerUpTimestamp = ts },
             onRequestLayoutPass = { requestLayoutPass() },
         )
         setupKeyboardEvents()
 
-        domArchitectureComponentsOwner.registry.currentState = Lifecycle.State.RESUMED
+        domArchitectureComponentsOwner.registry.currentState =
+            if (isDocumentVisibleJs()) Lifecycle.State.RESUMED else Lifecycle.State.CREATED
         unregisterFontLoadedListener = DomFontRegistry.addOnFontLoadedListener {
             invalidateTreeForFontLoad(root)
+            fullTreeSyncRequired = true
             requestLayoutPass()
         }
     }
 
     private fun invalidateTreeForFontLoad(node: LayoutNode) {
-        nodeStateMap[node]?.drawDirty = true
+        nodeStateMap[node]?.let {
+            it.drawDirty = true
+            it.layoutDirty = true
+            it.subtreeDirty = true
+        }
         node.invalidateMeasurements()
         val children = node.children
         for (i in 0 until children.size) {
@@ -574,12 +780,34 @@ internal class DomComposeOwner(
         }
     }
 
+    private fun detectReducedMotion(): Boolean {
+        return try {
+            window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun setupReducedMotionObserver() {
+        try {
+            val mq = window.matchMedia("(prefers-reduced-motion: reduce)")
+            reducedMotionMediaQuery = mq
+            val listener: (Event) -> Unit = {
+                reducedMotionState.value = mq.matches
+            }
+            onReducedMotionChangeListener = listener
+            mq.addEventListener("change", listener)
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun setupKeyboardEvents() {
         val onKey: (Event) -> Unit = { e ->
             val ke = e as? KeyboardEvent
             if (
                 ke != null &&
                 !ke.defaultPrevented &&
+                !DomModalOverlayStack.isBlockedByTopModal(this) &&
                 !domTextInputService.isComposing &&
                 !isImeComposingKey(ke)
             ) {
@@ -709,7 +937,11 @@ internal class DomComposeOwner(
                         LocalInternalViewModelStoreOwner provides domArchitectureComponentsOwner,
                         LocalInternalNavigationEventDispatcherOwner provides domArchitectureComponentsOwner,
                         LocalLutaHmrGeneration provides currentGeneration,
-                        content = currentContent
+                        content = {
+                            WithNestedScrollObserver(rootScrollObserver) {
+                                currentContent()
+                            }
+                        }
                     )
                     SideEffect {
                         isHmrUpdateActive = false
@@ -717,6 +949,7 @@ internal class DomComposeOwner(
                 }
             )
         }
+        fullTreeSyncRequired = true
         requestLayoutPass()
     }
 
@@ -732,51 +965,95 @@ internal class DomComposeOwner(
             hmrGeneration.intValue += 1
         }
         Snapshot.sendApplyNotifications()
+        fullTreeSyncRequired = true
         requestLayoutPass()
     }
 
     fun saveState(): Map<String, List<Any?>> = saveableStateRegistry.performSave()
 
     fun requestLayoutPass() {
-        if (isLayoutPassScheduled) return
-        isLayoutPassScheduled = true
-        window.requestAnimationFrame {
-            isLayoutPassScheduled = false
-            measureAndLayout(sendPointerUpdate = true)
-        }
+        DomFrameScheduler.scheduleLayoutPass(this)
+    }
+
+    internal fun runScheduledLayoutPass() {
+        measureAndLayout(sendPointerUpdate = true)
     }
 
     override fun measureAndLayout(sendPointerUpdate: Boolean) {
         val rootNode = root
         if (!rootNode.isAttached) return
-        drainEndApplyChangesListeners()
-
-        val (w, h) = syncWindowInfoSize()
-
-        if (w > 0 && h > 0) {
-            val constraints = if (isPopup) {
-                Constraints(minWidth = 0, maxWidth = w, minHeight = 0, maxHeight = h)
-            } else {
-                Constraints.fixed(w, h)
-            }
-            measureAndLayoutDelegate.updateRootConstraints(constraints)
+        val hadEndListeners = endApplyChangesListeners.isNotEmpty()
+        if (hadEndListeners) {
+            drainEndApplyChangesListeners()
+            needsMeasurePass = true
         }
-        measureAndLayoutDelegate.measureAndLayout()
-        measureAndLayoutDelegate.dispatchOnPositionedCallbacks()
-        val imeFocusedBeforeSync = domTextInputService.isImeElement(document.activeElement)
+
+        val runFullMeasure = needsMeasurePass ||
+            fullTreeSyncRequired ||
+            viewportSizeDirty ||
+            isPopup ||
+            measureAndLayoutDelegate.hasPendingMeasureOrLayout
+        needsMeasurePass = false
+
+        val (w, h) = syncWindowInfoSize(forceRead = viewportSizeDirty || isPopup)
+
+        if (runFullMeasure) {
+            if (w > 0 && h > 0) {
+                val constraints = if (isPopup) {
+                    Constraints(minWidth = 0, maxWidth = w, minHeight = 0, maxHeight = h)
+                } else {
+                    Constraints.fixed(w, h)
+                }
+                measureAndLayoutDelegate.updateRootConstraints(constraints)
+            }
+            measureAndLayoutDelegate.measureAndLayout()
+            measureAndLayoutDelegate.dispatchOnPositionedCallbacks()
+            rectManager.updateOffsets(
+                screenOffset = windowOffset,
+                windowOffset = windowOffset,
+                viewToWindowMatrix = identityMatrix,
+                windowWidth = w,
+                windowHeight = h,
+            )
+            rectManager.dispatchCallbacks()
+        }
+        val imeFocusedBeforeSync = if (runFullMeasure || activeInputMethodRequest != null) {
+            domTextInputService.isImeElement(document.activeElement)
+        } else {
+            false
+        }
         isSyncingDom = true
         domTextInputService.setDomSyncing(true)
+        val forceFull = fullTreeSyncRequired
+        fullTreeSyncRequired = false
+        passNodesVisited = 0
+        passNodesRedrawn = 0
         try {
-            refreshActiveEditableTarget(activeInputMethodRequest)
-            syncNodeTreeToDom(rootNode)
-            domTextInputService.restoreFocusIfActiveOrPending(imeFocusedBeforeSync)
+            if (runFullMeasure || activeInputMethodRequest != null) {
+                refreshActiveEditableTarget(activeInputMethodRequest)
+            }
+            syncNodeTreeToDom(rootNode, forceFullTree = forceFull)
+            if (runFullMeasure || activeInputMethodRequest != null) {
+                domTextInputService.restoreFocusIfActiveOrPending(imeFocusedBeforeSync)
+                focusController.syncDomFocusToComposeFocus()
+                syncTextToolbarDom()
+            }
         } finally {
             domTextInputService.setDomSyncing(false)
             isSyncingDom = false
+            recordDomSyncTelemetryJs(passNodesVisited, passNodesRedrawn)
+        }
+
+        if (!hasDismissedSplash && !isPopup) {
+            hasDismissedSplash = true
+            removeSplashElementJs()
         }
 
         if (isPopup) {
             onPopupLayoutChange?.invoke(rootNode.width, rootNode.height)
+        }
+        if (sendPointerUpdate && runFullMeasure) {
+            pointerController?.dispatchHoverRefresh()
         }
     }
 
@@ -789,7 +1066,7 @@ internal class DomComposeOwner(
         try {
             refreshActiveEditableTarget(activeInputMethodRequest)
             val rootFlow = if (layoutNode === root) null else nodeStateMap[layoutNode]?.lastFlowStyle
-            syncNodeTreeToDom(layoutNode, flowStyle = rootFlow)
+            syncNodeTreeToDom(layoutNode, flowStyle = rootFlow, parentLayoutDirty = true)
             domTextInputService.restoreFocusIfActiveOrPending(imeFocusedBeforeSync)
         } finally {
             domTextInputService.setDomSyncing(false)
@@ -806,6 +1083,8 @@ internal class DomComposeOwner(
         ancestorLayerInvalidated: Boolean = false,
         insideActiveEditable: Boolean = false,
         flowStyle: ChildFlowStyle? = null,
+        parentLayoutDirty: Boolean = false,
+        forceFullTree: Boolean = false,
     ): Boolean {
         val state = nodeStateMap.getOrPut(node) { NodeDomState() }
         if (!node.isAttached || !node.isPlaced) {
@@ -814,8 +1093,28 @@ internal class DomComposeOwner(
                 shadowDomMap[node]?.style?.display = "none"
                 state.lastHidden = true
             }
+            state.subtreeDirty = false
+            state.layoutDirty = false
             return false
         }
+
+        val canSkipCleanSubtree = !forceFullTree &&
+            !parentLayoutDirty &&
+            !ancestorLayerInvalidated &&
+            !state.subtreeDirty &&
+            !state.layoutDirty &&
+            !state.drawDirty &&
+            !state.layerInvalidated &&
+            state.initialized &&
+            !state.lastHidden &&
+            node.modifier === state.lastModifier &&
+            state.lastSemanticsGen == semanticsGeneration &&
+            node !== activeInnerEditableNode &&
+            !insideActiveEditable
+        if (canSkipCleanSubtree) {
+            return false
+        }
+        passNodesVisited++
 
         val modifierChanged = node.modifier !== state.lastModifier
         val needsSemanticsSync = !state.initialized || modifierChanged || state.lastSemanticsGen != semanticsGeneration
@@ -831,10 +1130,10 @@ internal class DomComposeOwner(
                 existing = element,
                 state = state,
                 semanticsGeneration = semanticsGeneration,
-                lastPointerUpTimestamp = { lastPointerUpTimestamp },
+                wasPointerActivatedRecently = { (window.performance.now() - lastPointerUpTimestamp) < 150.0 },
                 onRequestLayoutPass = { requestLayoutPass() },
             )
-            if (element == null) {
+            if (synced !== element) {
                 nodeDomMap[node] = synced
             }
             element = synced
@@ -962,7 +1261,7 @@ internal class DomComposeOwner(
 
         if (needsDraw) {
             redrewSelf = true
-            hostEl.style.setProperty("transform-origin", "")
+            passNodesRedrawn++
 
             var textSpanToCheck: HTMLElement? = null
             var childScan = hostEl.firstElementChild
@@ -995,16 +1294,7 @@ internal class DomComposeOwner(
             drawContext.currentDrawingHasLayerTransform = false
             drawContext.currentDrawingUsesFlowPosition = usesFlow
             drawContext.currentDrawingAccumAlpha = 1f
-            hostEl.style.boxShadow = ""
-            hostEl.style.border = if (state.isButton) "none" else ""
-            hostEl.style.borderRadius = ""
-            hostEl.style.setProperty("overflow", "visible")
-            hostEl.style.setProperty("clip-path", "")
-            hostEl.style.setProperty("filter", "")
-            hostEl.style.opacity = "1"
-            hostEl.style.background = ""
-            hostEl.removeAttribute("data-luta-gradient")
-            hostEl.style.backgroundColor = if (state.isButton) "transparent" else ""
+            resetHostDrawStylesJs(hostEl, state.isButton, usesFlow)
 
             val domCanvas = DomCanvas(hostEl)
             try {
@@ -1021,7 +1311,8 @@ internal class DomComposeOwner(
                 if (isInEditableSubtree && domCanvas.capturedEditableTextStyle != null) {
                     activeCapturedEditableTextStyle = domCanvas.capturedEditableTextStyle
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                reportDomEngineError("DomComposeOwner.draw", t)
             } finally {
                 state.lastBorderWidthPx = domCanvas.appliedBorderWidthPx
                 drawContext.currentDrawingUsesFlowPosition = false
@@ -1052,97 +1343,202 @@ internal class DomComposeOwner(
         }
 
         val childInheritInvalidation = ownLayerInvalidated || inheritedDrawDirty
-        var prevNode: Node? = null
-        var scan = hostEl.firstChild
-        while (scan != null) {
-            val isChildNode = (scan as? HTMLElement)?.let {
-                it.hasAttribute("data-luta-node") || it.hasAttribute("data-luta-shadow-for")
-            } == true
-            if (isChildNode) break
-            prevNode = scan
-            scan = scan.nextSibling
-        }
-        fun placeAfterCursor(target: HTMLElement) {
-            val currentPrev = prevNode
-            val expectedNext = if (currentPrev == null) hostEl.firstChild else currentPrev.nextSibling
-            if (target !== expectedNext) {
-                hostEl.insertBefore(target, expectedNext)
-            }
-            prevNode = target
-        }
+        val needsContainerLayout = forceFullTree ||
+            !state.initialized ||
+            state.layoutDirty ||
+            parentLayoutDirty ||
+            sizeChanged ||
+            becameVisible ||
+            reparented ||
+            state.lastLayoutPlan == null ||
+            (redrewSelf && state.lastPlanBorderWidthPx != state.lastBorderWidthPx)
 
         var anyDescendantRedrew = false
         val zChildren = node.zSortedChildren
-        val placedChildren = ArrayList<LayoutNode>(zChildren.size)
-        val childBoxes = ArrayList<ChildBox>(zChildren.size)
-        for (i in 0 until zChildren.size) {
-            val child = zChildren[i]
-            if (child.isAttached && child.isPlaced) {
-                placedChildren.add(child)
-                val childOffset = computeLayoutOffsetRelativeToParentOuter(child)
-                val childHasLayerTransform = nodeStateMap[child]?.hasLayerTransform == true
-                childBoxes.add(
-                    ChildBox(
-                        x = childOffset.x,
-                        y = childOffset.y,
-                        width = child.width,
-                        height = child.height,
-                        hasLayerTransform = childHasLayerTransform,
-                    )
-                )
-            }
-        }
 
-        val eligibleForFlow = !isEditableSubtreeRoot &&
-            interopHolder == null &&
-            !state.isCheckbox &&
-            !state.isSwitch &&
-            !state.isRadioButton &&
-            placedChildren.isNotEmpty()
-        var layoutPlan = DomLayoutClassifier.classify(
-            containerWidth = nodeW,
-            containerHeight = nodeH,
-            borderWidthPx = state.lastBorderWidthPx,
-            children = childBoxes,
-            eligibleForFlow = eligibleForFlow,
-        )
-        applyContainerLayoutPlan(hostEl, state, layoutPlan)
-
-        val placedChildStyleMap = if (placedChildren.isNotEmpty()) {
-            HashMap<LayoutNode, ChildFlowStyle>(placedChildren.size).also { map ->
-                for (i in placedChildren.indices) {
-                    map[placedChildren[i]] = layoutPlan.childStyles[i]
-                }
-            }
-        } else null
-
-        for (i in 0 until zChildren.size) {
-            val child = zChildren[i]
-            val childFlow = placedChildStyleMap?.get(child)
-            if (syncNodeTreeToDom(child, childInheritInvalidation, isInEditableSubtree, childFlow)) {
-                anyDescendantRedrew = true
-            }
-            if (child.isAttached && child.isPlaced) {
-                shadowDomMap[child]?.let { shadowEl ->
-                    if (shadowEl.parentElement == hostEl) placeAfterCursor(shadowEl)
-                }
-                nodeDomMap[child]?.let { childEl ->
-                    if (childEl.parentElement == hostEl) placeAfterCursor(childEl)
-                }
-            }
-        }
-
-        if (layoutPlan.mode != DomLayoutMode.ABSOLUTE && placedChildren.any { nodeStateMap[it]?.hasLayerTransform == true }) {
-            layoutPlan = DomLayoutClassifier.classify(nodeW, nodeH, state.lastBorderWidthPx, childBoxes, false)
-            applyContainerLayoutPlan(hostEl, state, layoutPlan)
+        if (!needsContainerLayout) {
+            var childAcquiredLayerTransform = false
+            val parentUsesFlowPlan = state.lastLayoutPlan?.mode != DomLayoutMode.ABSOLUTE
             for (i in 0 until zChildren.size) {
                 val child = zChildren[i]
-                if (nodeStateMap[child]?.hasLayerTransform == true) {
-                    nodeStateMap[child]?.drawDirty = true
+                val childState = nodeStateMap[child]
+                if (childState == null ||
+                    !childState.initialized ||
+                    childState.subtreeDirty ||
+                    childState.layoutDirty ||
+                    childState.drawDirty ||
+                    childState.layerInvalidated ||
+                    childInheritInvalidation ||
+                    isInEditableSubtree ||
+                    child === activeInnerEditableNode
+                ) {
+                    val hadTransform = childState?.hasLayerTransform == true
+                    if (syncNodeTreeToDom(
+                            node = child,
+                            ancestorLayerInvalidated = childInheritInvalidation,
+                            insideActiveEditable = isInEditableSubtree,
+                            flowStyle = childState?.lastFlowStyle,
+                            parentLayoutDirty = false,
+                            forceFullTree = false,
+                        )
+                    ) {
+                        anyDescendantRedrew = true
+                    }
+                    if (parentUsesFlowPlan && !hadTransform && nodeStateMap[child]?.hasLayerTransform == true) {
+                        childAcquiredLayerTransform = true
+                    }
                 }
-                syncNodeTreeToDom(child, childInheritInvalidation, isInEditableSubtree, null)
+            }
+            if (childAcquiredLayerTransform) {
+                state.layoutDirty = true
+                // Fall through via full container re-classification below.
+                val childBoxesFallback = ArrayList<ChildBox>(zChildren.size)
+                for (i in 0 until zChildren.size) {
+                    val child = zChildren[i]
+                    if (child.isAttached && child.isPlaced) {
+                        val childOffset = computeLayoutOffsetRelativeToParentOuter(child)
+                        childBoxesFallback.add(
+                            ChildBox(
+                                x = childOffset.x,
+                                y = childOffset.y,
+                                width = child.width,
+                                height = child.height,
+                                hasLayerTransform = nodeStateMap[child]?.hasLayerTransform == true,
+                            )
+                        )
+                    }
+                }
+                val fallbackPlan = DomLayoutClassifier.classify(nodeW, nodeH, state.lastBorderWidthPx, childBoxesFallback, false)
+                applyContainerLayoutPlan(hostEl, state, fallbackPlan)
+                state.lastPlanWidth = nodeW
+                state.lastPlanHeight = nodeH
+                state.lastPlanBorderWidthPx = state.lastBorderWidthPx
+                state.lastPlanEligible = false
+                state.lastPlanChildBoxes = childBoxesFallback
+                for (i in 0 until zChildren.size) {
+                    val child = zChildren[i]
+                    if (nodeStateMap[child]?.hasLayerTransform == true) {
+                        nodeStateMap[child]?.drawDirty = true
+                    }
+                    syncNodeTreeToDom(child, childInheritInvalidation, isInEditableSubtree, null, parentLayoutDirty = true, forceFullTree = false)
+                }
+            }
+        } else {
+            var prevNode: Node? = null
+            var scan = hostEl.firstChild
+            while (scan != null) {
+                val isChildNode = (scan as? HTMLElement)?.let {
+                    it.hasAttribute("data-luta-node") || it.hasAttribute("data-luta-shadow-for")
+                } == true
+                if (isChildNode) break
+                prevNode = scan
+                scan = scan.nextSibling
+            }
+            fun placeAfterCursor(target: HTMLElement) {
+                val currentPrev = prevNode
+                val expectedNext = if (currentPrev == null) hostEl.firstChild else currentPrev.nextSibling
+                if (target !== expectedNext) {
+                    hostEl.insertBefore(target, expectedNext)
+                }
+                prevNode = target
+            }
+
+            val placedChildren = ArrayList<LayoutNode>(zChildren.size)
+            val childBoxes = ArrayList<ChildBox>(zChildren.size)
+            for (i in 0 until zChildren.size) {
+                val child = zChildren[i]
+                if (child.isAttached && child.isPlaced) {
+                    placedChildren.add(child)
+                    val childOffset = computeLayoutOffsetRelativeToParentOuter(child)
+                    val childHasLayerTransform = nodeStateMap[child]?.hasLayerTransform == true
+                    childBoxes.add(
+                        ChildBox(
+                            x = childOffset.x,
+                            y = childOffset.y,
+                            width = child.width,
+                            height = child.height,
+                            hasLayerTransform = childHasLayerTransform,
+                        )
+                    )
+                }
+            }
+
+            val eligibleForFlow = !isEditableSubtreeRoot &&
+                interopHolder == null &&
+                !state.isCheckbox &&
+                !state.isSwitch &&
+                !state.isRadioButton &&
+                placedChildren.isNotEmpty()
+            var layoutPlan = if (
+                state.lastLayoutPlan != null &&
+                state.lastPlanWidth == nodeW &&
+                state.lastPlanHeight == nodeH &&
+                state.lastPlanBorderWidthPx == state.lastBorderWidthPx &&
+                state.lastPlanEligible == eligibleForFlow &&
+                state.lastPlanChildBoxes == childBoxes
+            ) {
+                state.lastLayoutPlan!!
+            } else {
+                DomLayoutClassifier.classify(
+                    containerWidth = nodeW,
+                    containerHeight = nodeH,
+                    borderWidthPx = state.lastBorderWidthPx,
+                    children = childBoxes,
+                    eligibleForFlow = eligibleForFlow,
+                ).also {
+                    state.lastPlanWidth = nodeW
+                    state.lastPlanHeight = nodeH
+                    state.lastPlanBorderWidthPx = state.lastBorderWidthPx
+                    state.lastPlanEligible = eligibleForFlow
+                    state.lastPlanChildBoxes = childBoxes
+                }
+            }
+            applyContainerLayoutPlan(hostEl, state, layoutPlan)
+
+            val placedChildStyleMap = if (placedChildren.isNotEmpty()) {
+                HashMap<LayoutNode, ChildFlowStyle>(placedChildren.size).also { map ->
+                    for (i in placedChildren.indices) {
+                        map[placedChildren[i]] = layoutPlan.childStyles[i]
+                    }
+                }
+            } else null
+
+            for (i in 0 until zChildren.size) {
+                val child = zChildren[i]
+                val childFlow = placedChildStyleMap?.get(child)
+                if (syncNodeTreeToDom(child, childInheritInvalidation, isInEditableSubtree, childFlow, parentLayoutDirty = true, forceFullTree = forceFullTree)) {
+                    anyDescendantRedrew = true
+                }
+                if (child.isAttached && child.isPlaced) {
+                    shadowDomMap[child]?.let { shadowEl ->
+                        if (shadowEl.parentElement == hostEl) placeAfterCursor(shadowEl)
+                    }
+                    nodeDomMap[child]?.let { childEl ->
+                        if (childEl.parentElement == hostEl) placeAfterCursor(childEl)
+                    }
+                }
+            }
+
+            if (layoutPlan.mode != DomLayoutMode.ABSOLUTE && placedChildren.any { nodeStateMap[it]?.hasLayerTransform == true }) {
+                layoutPlan = DomLayoutClassifier.classify(nodeW, nodeH, state.lastBorderWidthPx, childBoxes, false)
+                state.lastPlanWidth = nodeW
+                state.lastPlanHeight = nodeH
+                state.lastPlanBorderWidthPx = state.lastBorderWidthPx
+                state.lastPlanEligible = false
+                state.lastPlanChildBoxes = childBoxes
+                applyContainerLayoutPlan(hostEl, state, layoutPlan)
+                for (i in 0 until zChildren.size) {
+                    val child = zChildren[i]
+                    if (nodeStateMap[child]?.hasLayerTransform == true) {
+                        nodeStateMap[child]?.drawDirty = true
+                    }
+                    syncNodeTreeToDom(child, childInheritInvalidation, isInEditableSubtree, null, parentLayoutDirty = true, forceFullTree = forceFullTree)
+                }
             }
         }
+
+        state.subtreeDirty = false
+        state.layoutDirty = false
 
         if (isEditableSubtreeRoot) {
             val req = activeInputMethodRequest
@@ -1209,6 +1605,8 @@ internal class DomComposeOwner(
         scheduleMeasureAndLayout: Boolean,
     ) {
         nodeStateMap[layoutNode]?.drawDirty = true
+        markNodeLayoutDirty(layoutNode)
+        markNodeLayoutDirty(layoutNode.parent)
         if (affectsLookahead) {
             if (measureAndLayoutDelegate.requestLookaheadRemeasure(layoutNode, forceRequest) &&
                 scheduleMeasureAndLayout
@@ -1227,6 +1625,8 @@ internal class DomComposeOwner(
         affectsLookahead: Boolean,
         forceRequest: Boolean,
     ) {
+        markNodeLayoutDirty(layoutNode)
+        markNodeLayoutDirty(layoutNode.parent)
         if (affectsLookahead) {
             if (measureAndLayoutDelegate.requestLookaheadRelayout(layoutNode, forceRequest)) {
                 requestLayoutPass()
@@ -1242,11 +1642,16 @@ internal class DomComposeOwner(
 
     override fun onPreAttach(node: LayoutNode) {
         _layoutNodes[node.semanticsId] = node
+        markNodeLayoutDirty(node.parent)
     }
 
-    override fun onPostAttach(node: LayoutNode) {}
+    override fun onPostAttach(node: LayoutNode) {
+        markNodeLayoutDirty(node)
+        markNodeLayoutDirty(node.parent)
+    }
 
     override fun onDetach(node: LayoutNode) {
+        val parent = node.parent
         _layoutNodes.remove(node.semanticsId)
         measureAndLayoutDelegate.onNodeDetached(node)
         snapshotObserver.clear(node)
@@ -1258,6 +1663,7 @@ internal class DomComposeOwner(
         if (node === activeInnerEditableNode) activeInnerEditableNode = null
         shadowDomMap.remove(node)?.remove()
         nodeStateMap.remove(node)
+        markNodeLayoutDirty(parent)
     }
 
     override fun calculatePositionInWindow(localPosition: Offset): Offset =
@@ -1274,6 +1680,7 @@ internal class DomComposeOwner(
         explicitLayer: GraphicsLayer?,
     ): OwnedLayer = createDomOwnedLayer(
         drawBlock = drawBlock,
+        invalidateParentLayer = invalidateParentLayer,
         explicitLayer = explicitLayer,
         drawContext = drawContext,
         density = density,
@@ -1281,19 +1688,139 @@ internal class DomComposeOwner(
         nodeStateMap = nodeStateMap,
         shadowDomMap = shadowDomMap,
         isSyncingDom = { isSyncingDom },
+        markSubtreeDirty = { markSubtreeDirty(it) },
         requestLayoutPass = { requestLayoutPass() },
     )
 
     override fun onSemanticsChange() {
         semanticsGeneration++
+        fullTreeSyncRequired = true
+        requestLayoutPass()
     }
 
     override fun onLayoutChange(layoutNode: LayoutNode) {
+        markNodeLayoutDirty(layoutNode)
+        markNodeLayoutDirty(layoutNode.parent)
         requestLayoutPass()
     }
 
     override fun onLayoutNodeDeactivated(layoutNode: LayoutNode) {
         nodeStateMap[layoutNode]?.drawDirty = true
+        markNodeLayoutDirty(layoutNode)
+        markNodeLayoutDirty(layoutNode.parent)
+    }
+
+    override fun onPreLayoutNodeReused(layoutNode: LayoutNode, oldSemanticsId: Int) {
+        _layoutNodes.remove(oldSemanticsId)
+        rectManager.remove(layoutNode)
+    }
+
+    override fun onPostLayoutNodeReused(layoutNode: LayoutNode, oldSemanticsId: Int) {
+        _layoutNodes[layoutNode.semanticsId] = layoutNode
+        nodeStateMap[layoutNode]?.let { st ->
+            st.drawDirty = true
+            st.layoutDirty = true
+            st.subtreeDirty = true
+            st.lastSemanticsGen = -1
+            st.lastLayoutPlan = null
+            st.lastPlanChildBoxes = null
+            st.lastFlowStyle = null
+        }
+        markNodeLayoutDirty(layoutNode.parent)
+        nodeDomMap[layoutNode]?.setAttribute("data-luta-node", layoutNode.semanticsId.toString())
+        requestLayoutPass()
+    }
+
+    override fun invalidateRootLayer() {
+        fullTreeSyncRequired = true
+        fun markUnlayeredSubtreeDirty(curr: LayoutNode) {
+            val st = nodeStateMap[curr]
+            if (st != null) {
+                st.drawDirty = true
+                st.subtreeDirty = true
+            }
+            val children = curr.zSortedChildren
+            for (i in 0 until children.size) {
+                val child = children[i]
+                if (nodeStateMap[child]?.hasOwnLayer != true) {
+                    markUnlayeredSubtreeDirty(child)
+                }
+            }
+        }
+        markUnlayeredSubtreeDirty(root)
+        requestLayoutPass()
+    }
+
+    override fun dispatchOnScrollChanged(delta: Offset) {
+        pointerController?.dispatchHoverRefresh()
+    }
+
+    override fun incrementKeepScreenOnCount() {
+        keepScreenOnCount++
+        if (keepScreenOnCount == 1) {
+            setScreenWakeLockJs(true)
+        }
+    }
+
+    override fun decrementKeepScreenOnCount() {
+        if (keepScreenOnCount > 0) {
+            keepScreenOnCount--
+            if (keepScreenOnCount == 0) {
+                setScreenWakeLockJs(false)
+            }
+        }
+    }
+
+    private fun syncTextToolbarDom() {
+        val menu = webTextToolbar.menu
+        if (menu == lastRenderedToolbarMenu) return
+        lastRenderedToolbarMenu = menu
+        if (menu == null) {
+            textToolbarHostEl?.remove()
+            textToolbarHostEl = null
+            return
+        }
+        val bar = textToolbarHostEl ?: (document.createElement("div") as HTMLElement).also { el ->
+            el.setAttribute("data-luta-text-toolbar", "true")
+            el.setAttribute("role", "toolbar")
+            el.style.position = "fixed"
+            el.style.zIndex = "2147483000"
+            el.addEventListener("pointerdown", { ev -> ev.stopPropagation() })
+            rootContainer.appendChild(el)
+            textToolbarHostEl = el
+        }
+        bar.innerHTML = ""
+        fun addAction(label: String, action: (() -> Unit)?) {
+            if (action == null) return
+            val btn = (document.createElement("button") as HTMLElement).apply {
+                setAttribute("type", "button")
+                textContent = label
+                addEventListener("pointerdown", { ev -> ev.stopPropagation() })
+                addEventListener("click", { ev ->
+                    ev.stopPropagation()
+                    action()
+                    webTextToolbar.hide()
+                    syncTextToolbarDom()
+                    requestLayoutPass()
+                })
+            }
+            bar.appendChild(btn)
+        }
+        addAction("Cut", menu.onCutRequested)
+        addAction("Copy", menu.onCopyRequested)
+        addAction("Paste", menu.onPasteRequested)
+        addAction("Select all", menu.onSelectAllRequested)
+        if (bar.childElementCount == 0) {
+            bar.remove()
+            textToolbarHostEl = null
+            return
+        }
+        val rootRect = rootContainer.getBoundingClientRect()
+        val left = (rootRect.left + menu.rect.left).coerceIn(8.0, (window.innerWidth - 180).coerceAtLeast(8).toDouble())
+        val preferredTop = rootRect.top + menu.rect.top - 44.0
+        val top = if (preferredTop >= 8.0) preferredTop else (rootRect.top + menu.rect.bottom + 8.0).coerceAtMost((window.innerHeight - 48).coerceAtLeast(8).toDouble())
+        bar.style.left = "${left}px"
+        bar.style.top = "${top}px"
     }
 
     override fun onInteropViewLayoutChange(view: InteropView) {}
@@ -1325,6 +1852,7 @@ internal class DomComposeOwner(
     private fun markSubtreeDrawDirty(node: LayoutNode?) {
         if (node == null) return
         nodeStateMap[node]?.drawDirty = true
+        markSubtreeDirty(node)
         val children = node.children
         for (i in 0 until children.size) {
             markSubtreeDrawDirty(children[i])
@@ -1493,9 +2021,23 @@ internal class DomComposeOwner(
     fun dispose() {
         if (isDisposed) return
         isDisposed = true
+        DomFrameScheduler.cancelOwner(this)
+        if (isModalOverlay) {
+            DomModalOverlayStack.pop(this)
+        }
+        if (keepScreenOnCount > 0) {
+            keepScreenOnCount = 0
+            setScreenWakeLockJs(false)
+        }
+        textToolbarHostEl?.remove()
+        textToolbarHostEl = null
         onHmrRecompositionFailure = null
         disconnectDirObserver?.invoke()
         disconnectDirObserver = null
+        disconnectResizeObserver?.invoke()
+        disconnectResizeObserver = null
+        disconnectVisualViewportListeners?.invoke()
+        disconnectVisualViewportListeners = null
         backNavigationInput?.let { input ->
             domArchitectureComponentsOwner.navigationEventDispatcher.removeInput(input)
             input.dispose()
@@ -1515,14 +2057,18 @@ internal class DomComposeOwner(
         onResizeListener?.let { window.removeEventListener("resize", it) }
         onWindowFocusListener?.let { window.removeEventListener("focus", it) }
         onWindowBlurListener?.let { window.removeEventListener("blur", it) }
+        onVisibilityChangeListener?.let { document.removeEventListener("visibilitychange", it) }
+        onPageHideListener?.let { window.removeEventListener("pagehide", it) }
+        onPageShowListener?.let { window.removeEventListener("pageshow", it) }
         onKeyListener?.let {
             window.removeEventListener("keydown", it)
             window.removeEventListener("keyup", it)
         }
         onCopyCaptureListener?.let { rootContainer.removeEventListener("copy", it, true) }
-        detachPointerEvents?.invoke()
-        detachPointerEvents = null
+        pointerController?.dispose()
+        pointerController = null
         onDarkModeChangeListener?.let { darkModeMediaQuery?.removeEventListener("change", it) }
+        onReducedMotionChangeListener?.let { reducedMotionMediaQuery?.removeEventListener("change", it) }
         shadowDomMap.values.forEach { it.remove() }
         shadowDomMap.clear()
         nodeDomMap.values.forEach { it.remove() }
@@ -1541,12 +2087,25 @@ private fun ensureBaseDomStyles() {
     val style = document.createElement("style")
     style.setAttribute("data-luta-base-reset", "true")
     style.textContent = """
+        [data-luta-viewport="true"],
+        [data-luta-popup-overlay="true"],
+        [data-luta-popup-backdrop="true"],
         div[data-luta-node],
         button[data-luta-node],
         [data-luta-clickable="true"],
         [role="textbox"] {
             user-select: none;
             -webkit-user-select: none;
+            -webkit-tap-highlight-color: transparent;
+            -webkit-touch-callout: none;
+        }
+        [data-luta-node]:focus {
+            outline: none;
+        }
+        [data-luta-input-mode="keyboard"] [data-luta-node]:focus-visible {
+            outline: 2px solid Highlight;
+            outline: 2px solid -webkit-focus-ring-color;
+            outline-offset: -2px;
         }
         button[data-luta-node] {
             appearance: none;
@@ -1564,6 +2123,15 @@ private fun ensureBaseDomStyles() {
             user-select: text;
             -webkit-user-select: text;
             cursor: text;
+            -webkit-touch-callout: none;
+        }
+        @media (pointer: coarse) {
+            span[data-luta-text] {
+                pointer-events: none;
+                user-select: none;
+                -webkit-user-select: none;
+                cursor: inherit;
+            }
         }
         [data-luta-clickable="true"] span[data-luta-text],
         [role="textbox"] span[data-luta-text] {
@@ -1581,6 +2149,7 @@ private fun ensureBaseDomStyles() {
             padding: 0;
             margin: 0;
             pointer-events: auto;
+            touch-action: auto;
             user-select: text;
             -webkit-user-select: text;
             cursor: text;
@@ -1593,6 +2162,29 @@ private fun ensureBaseDomStyles() {
             margin: 0;
             padding: 0;
             pointer-events: none;
+        }
+        [data-luta-text-toolbar="true"] {
+            display: inline-flex;
+            gap: 4px;
+            padding: 4px 6px;
+            border-radius: 8px;
+            background: #202124;
+            color: #ffffff;
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
+            font: 500 13px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            pointer-events: auto;
+        }
+        [data-luta-text-toolbar="true"] button {
+            appearance: none;
+            -webkit-appearance: none;
+            border: none;
+            background: transparent;
+            color: inherit;
+            padding: 6px 10px;
+            border-radius: 6px;
+            font: inherit;
+            cursor: pointer;
+            -webkit-tap-highlight-color: transparent;
         }
     """.trimIndent()
     head.appendChild(style)
@@ -1642,18 +2234,135 @@ private fun observeDocDirJs(onRtlChanged: (Boolean) -> Unit): () -> Unit = js(
     })()"""
 )
 
+@Suppress("OPT_IN_USAGE")
+private fun resetHostDrawStylesJs(host: HTMLElement, isButton: Boolean, usesFlow: Boolean): Unit = js(
+    """{
+        var s = host.style;
+        if (s.transformOrigin) s.transformOrigin = '';
+        if (s.mixBlendMode) s.mixBlendMode = '';
+        if (usesFlow && s.transform) s.transform = '';
+        if (s.boxShadow) s.boxShadow = '';
+        var wantBorder = isButton ? 'none' : '';
+        if (s.border !== wantBorder) s.border = wantBorder;
+        if (s.borderRadius) s.borderRadius = '';
+        if (s.overflow !== 'visible') s.overflow = 'visible';
+        if (s.clipPath) s.clipPath = '';
+        if (s.filter) s.filter = '';
+        if (s.opacity !== '1') s.opacity = '1';
+        if (s.background) s.background = '';
+        if (host.hasAttribute('data-luta-gradient')) host.removeAttribute('data-luta-gradient');
+        var wantBgColor = isButton ? 'transparent' : '';
+        if (s.backgroundColor !== wantBgColor) s.backgroundColor = wantBgColor;
+    }"""
+)
+
+@Suppress("OPT_IN_USAGE")
+private fun recordDomSyncTelemetryJs(visited: Int, redrawn: Int): Unit = js(
+    """{
+        var t = globalThis.__lutaTelemetry;
+        if (t) {
+            t.syncPasses = (t.syncPasses || 0) + 1;
+            t.nodesVisited = (t.nodesVisited || 0) + visited;
+            t.nodesRedrawn = (t.nodesRedrawn || 0) + redrawn;
+            t.lastVisited = visited;
+            t.lastRedrawn = redrawn;
+        }
+    }"""
+)
+
+internal object DomFrameScheduler {
+    private class FrameAwaiter<R>(
+        val onFrame: (Long) -> R,
+        val continuation: kotlinx.coroutines.CancellableContinuation<R>,
+    ) {
+        private var result: Result<R>? = null
+        fun runFrame(nanos: Long) {
+            result = runCatching { onFrame(nanos) }
+        }
+        fun resumeFrame() {
+            val r = result ?: return
+            result = null
+            if (continuation.isActive) {
+                continuation.resumeWith(r)
+            }
+        }
+    }
+
+    private val awaiters = mutableListOf<FrameAwaiter<*>>()
+    private val pendingOwners = LinkedHashSet<DomComposeOwner>()
+    private var rafId: Int? = null
+    private var isDispatching: Boolean = false
+
+    fun <R> enqueueAwaiter(
+        onFrame: (Long) -> R,
+        continuation: kotlinx.coroutines.CancellableContinuation<R>,
+    ) {
+        val awaiter = FrameAwaiter(onFrame, continuation)
+        awaiters.add(awaiter)
+        continuation.invokeOnCancellation {
+            awaiters.remove(awaiter)
+        }
+        ensureScheduled()
+    }
+
+    fun scheduleLayoutPass(owner: DomComposeOwner) {
+        if (owner.isDisposed) return
+        pendingOwners.add(owner)
+        if (!isDispatching) {
+            ensureScheduled()
+        }
+    }
+
+    fun cancelOwner(owner: DomComposeOwner) {
+        pendingOwners.remove(owner)
+    }
+
+    private fun ensureScheduled() {
+        if (rafId != null) return
+        rafId = window.requestAnimationFrame { time ->
+            rafId = null
+            dispatchFrame(time)
+        }
+    }
+
+    private fun dispatchFrame(time: Double) {
+        isDispatching = true
+        try {
+            val nanos = (time * 1_000_000.0).toLong()
+            if (awaiters.isNotEmpty()) {
+                val batch = awaiters.toTypedArray()
+                awaiters.clear()
+                for (i in batch.indices) {
+                    batch[i].runFrame(nanos)
+                }
+                Snapshot.sendApplyNotifications()
+                for (i in batch.indices) {
+                    batch[i].resumeFrame()
+                }
+            }
+            if (pendingOwners.isNotEmpty()) {
+                val owners = pendingOwners.toTypedArray()
+                pendingOwners.clear()
+                for (i in owners.indices) {
+                    val owner = owners[i]
+                    if (!owner.isDisposed) {
+                        owner.runScheduledLayoutPass()
+                    }
+                }
+            }
+        } finally {
+            isDispatching = false
+            if (awaiters.isNotEmpty() || pendingOwners.isNotEmpty()) {
+                ensureScheduled()
+            }
+        }
+    }
+}
+
 internal object DomFrameClock : MonotonicFrameClock {
     override suspend fun <R> withFrameNanos(onFrame: (frameTimeNanos: Long) -> R): R =
         suspendCancellableCoroutine { continuation ->
-            val id = window.requestAnimationFrame { time ->
-                val nanos = (time * 1_000_000.0).toLong()
-                val result = runCatching { onFrame(nanos) }
-                Snapshot.sendApplyNotifications()
-                continuation.resumeWith(result)
-            }
-            continuation.invokeOnCancellation {
-                window.cancelAnimationFrame(id)
-            }
+            DomFrameScheduler.enqueueAwaiter(onFrame, continuation)
         }
 }
 
@@ -1678,10 +2387,144 @@ internal object DomUriHandler : UriHandler {
             }
         }
         val colonIdx = normalized.indexOf(':')
+        var scheme: String? = null
         if (colonIdx in 0 until endOfPrefix) {
-            val scheme = normalized.substring(0, colonIdx).lowercase()
+            scheme = normalized.substring(0, colonIdx).lowercase()
             if (scheme !in allowedSchemes) return
         }
-        window.open(trimmed, "_blank", "noopener,noreferrer")
+        if (scheme == "mailto" || scheme == "tel") {
+            navigateDirectSchemeJs(trimmed)
+        } else {
+            window.open(trimmed, "_blank", "noopener,noreferrer")
+        }
     }
 }
+
+@Suppress("OPT_IN_USAGE")
+private fun navigateDirectSchemeJs(uri: String): Unit = js(
+    """(function() {
+        try {
+            var a = document.createElement('a');
+            a.href = uri;
+            a.style.display = 'none';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+        } catch (_) {
+            window.location.href = uri;
+        }
+    })()"""
+)
+
+@Suppress("OPT_IN_USAGE")
+private fun logDomEngineErrorJs(message: String): Unit = js(
+    "(typeof console !== 'undefined' && typeof console.error === 'function' ? console.error(message) : undefined)"
+)
+
+@Suppress("OPT_IN_USAGE")
+private fun isLutaStrictErrorsEnabledJs(): Boolean = js(
+    "Boolean(typeof window !== 'undefined' && window.__lutaStrictErrors === true)"
+)
+
+@Suppress("OPT_IN_USAGE")
+private fun isDocumentVisibleJs(): Boolean = js(
+    "(typeof document === 'undefined' || document.visibilityState !== 'hidden')"
+)
+
+@Suppress("OPT_IN_USAGE")
+private fun hasViewportFitCoverMetaJs(): Boolean = js(
+    """(function() {
+        try {
+            var meta = document.querySelector('meta[name="viewport"]');
+            var content = meta ? (meta.getAttribute('content') || '') : '';
+            return content.toLowerCase().indexOf('viewport-fit=cover') !== -1;
+        } catch (_) {
+            return false;
+        }
+    })()"""
+)
+
+@Suppress("OPT_IN_USAGE")
+private fun isStandalonePwaDisplayJs(): Boolean = js(
+    """(function() {
+        try {
+            if (window.navigator && window.navigator.standalone === true) return true;
+            if (typeof window.matchMedia === 'function') {
+                return window.matchMedia('(display-mode: standalone)').matches ||
+                    window.matchMedia('(display-mode: fullscreen)').matches;
+            }
+            return false;
+        } catch (_) {
+            return false;
+        }
+    })()"""
+)
+
+@Suppress("OPT_IN_USAGE")
+private fun observeElementResizeJs(target: HTMLElement, onResize: () -> Unit): () -> Unit = js(
+    """(function() {
+        if (typeof ResizeObserver === 'undefined') return function() {};
+        try {
+            var ro = new ResizeObserver(function() { onResize(); });
+            ro.observe(target);
+            return function() { ro.disconnect(); };
+        } catch (_) {
+            return function() {};
+        }
+    })()"""
+)
+
+@Suppress("OPT_IN_USAGE")
+private fun observeVisualViewportJs(onChange: () -> Unit): () -> Unit = js(
+    """(function() {
+        var vv = typeof window !== 'undefined' ? window.visualViewport : null;
+        if (!vv || typeof vv.addEventListener !== 'function') return function() {};
+        var fn = function() { onChange(); };
+        vv.addEventListener('resize', fn);
+        vv.addEventListener('scroll', fn);
+        return function() {
+            vv.removeEventListener('resize', fn);
+            vv.removeEventListener('scroll', fn);
+        };
+    })()"""
+)
+
+@Suppress("OPT_IN_USAGE")
+private fun removeSplashElementJs(): Unit = js(
+    """(function() {
+        try {
+            var splash = document.querySelector('[data-luta-splash]');
+            if (splash && splash.parentElement) splash.remove();
+        } catch (_) {}
+    })()"""
+)
+
+@Suppress("OPT_IN_USAGE")
+private fun setScreenWakeLockJs(enabled: Boolean): Unit = js(
+    """(function() {
+        try {
+            if (!window.isSecureContext || !navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') return;
+            if (enabled) {
+                if (!window.__lutaWakeLock && !window.__lutaWakeLockPending) {
+                    window.__lutaWakeLockPending = true;
+                    navigator.wakeLock.request('screen').then(function(sentinel) {
+                        window.__lutaWakeLockPending = false;
+                        window.__lutaWakeLock = sentinel;
+                        sentinel.addEventListener('release', function() {
+                            if (window.__lutaWakeLock === sentinel) window.__lutaWakeLock = null;
+                        });
+                    }, function() {
+                        window.__lutaWakeLockPending = false;
+                    });
+                }
+            } else {
+                window.__lutaWakeLockPending = false;
+                if (window.__lutaWakeLock) {
+                    var s = window.__lutaWakeLock;
+                    window.__lutaWakeLock = null;
+                    s.release().catch(function() {});
+                }
+            }
+        } catch (_) {}
+    })()"""
+)

@@ -87,11 +87,31 @@ class DomCanvas(
 
     private sealed class PendingSvgOp {
         var materialized: Element? = null
-        class Clip(val outline: Outline?, val size: IntSize, val tx: Float, val ty: Float) : PendingSvgOp()
+        class Clip(
+            val outline: Outline?,
+            val size: IntSize,
+            val tx: Float,
+            val ty: Float,
+            val enforcedByHostCss: Boolean = false,
+        ) : PendingSvgOp()
         class Transform(val transformCss: String) : PendingSvgOp()
         class Opacity(val alpha: Float, val tx: Float, val ty: Float) : PendingSvgOp()
+        class DifferenceMask(
+            val pathData: String,
+            val tx: Float,
+            val ty: Float,
+            val evenOdd: Boolean = false,
+        ) : PendingSvgOp()
     }
     private val pendingSvgOps = mutableListOf<PendingSvgOp>()
+
+    private fun hasNonHostSvgOps(): Boolean {
+        for (i in 0 until pendingSvgOps.size) {
+            val op = pendingSvgOps[i]
+            if (op !is PendingSvgOp.Clip || !op.enforcedByHostCss) return true
+        }
+        return false
+    }
 
     private data class CanvasState(
         val tx: Float,
@@ -123,6 +143,18 @@ class DomCanvas(
 
     override fun saveLayer(bounds: Rect, paint: Paint) {
         save()
+        if (paint.blendMode != BlendMode.SrcOver) {
+            DomDevDiagnostics.warnUnsupportedOnce(
+                apiKey = "DomCanvas.saveLayer.BlendMode.${paint.blendMode}",
+                message = "Canvas.saveLayer with BlendMode.${paint.blendMode} is not natively composited by Luta's DOM/SVG renderer. Use HtmlElementView (<canvas>) or Engine.CANVAS."
+            )
+        }
+        if (paint.colorFilter != null) {
+            DomDevDiagnostics.warnUnsupportedOnce(
+                apiKey = "DomCanvas.saveLayer.ColorFilter",
+                message = "Canvas.saveLayer with ColorFilter is not natively composited by Luta's DOM/SVG renderer. Apply ColorFilter on the inner draw call or use Engine.CANVAS."
+            )
+        }
         if (hasTarget() && paint.alpha < 1f) {
             val tx = currentTx
             val ty = currentTy
@@ -186,9 +218,9 @@ class DomCanvas(
         pushTransformGroup("matrix($a $b $c $d $e $f)")
     }
 
-    fun pushLayerClipOutline(outline: Outline?, size: IntSize) {
+    fun pushLayerClipOutline(outline: Outline?, size: IntSize, enforcedByHostCss: Boolean = false) {
         if (!hasTarget()) return
-        pendingSvgOps.add(PendingSvgOp.Clip(outline, size, currentTx, currentTy))
+        pendingSvgOps.add(PendingSvgOp.Clip(outline, size, currentTx, currentTy, enforcedByHostCss))
     }
 
     private fun materializeSvgOp(svgRoot: Element, parent: Element, op: PendingSvgOp): Element {
@@ -202,12 +234,7 @@ class DomCanvas(
                 parent.appendChild(g)
                 g
             }
-            is PendingSvgOp.Transform -> {
-                val g = document.createElementNS(SVG_NS, "g")
-                g.setAttribute("transform", op.transformCss)
-                parent.appendChild(g)
-                g
-            }
+            is PendingSvgOp.Transform -> appendSvgTransformGroupJs(parent, op.transformCss)
             is PendingSvgOp.Clip -> {
                 val defs = getOrCreateDefs(svgRoot)
                 val clipId = "luta-clip-${++globalClipIdCounter}"
@@ -277,18 +304,46 @@ class DomCanvas(
                 parent.appendChild(g)
                 g
             }
+            is PendingSvgOp.DifferenceMask -> {
+                val defs = getOrCreateDefs(svgRoot)
+                val maskId = "luta-mask-${++globalClipIdCounter}"
+                val maskEl = document.createElementNS(SVG_NS, "mask")
+                maskEl.setAttribute("id", maskId)
+                val bg = document.createElementNS(SVG_NS, "rect")
+                bg.setAttribute("x", "-10000")
+                bg.setAttribute("y", "-10000")
+                bg.setAttribute("width", "20000")
+                bg.setAttribute("height", "20000")
+                bg.setAttribute("fill", "white")
+                maskEl.appendChild(bg)
+                val hole = document.createElementNS(SVG_NS, "path")
+                hole.setAttribute("d", op.pathData)
+                hole.setAttribute("fill", "black")
+                if (op.evenOdd) {
+                    hole.setAttribute("fill-rule", "evenodd")
+                }
+                if (op.tx != 0f || op.ty != 0f) {
+                    hole.setAttribute("transform", "translate(${op.tx}, ${op.ty})")
+                }
+                maskEl.appendChild(hole)
+                defs.appendChild(maskEl)
+                val g = document.createElementNS(SVG_NS, "g")
+                g.setAttribute("mask", "url(#$maskId)")
+                parent.appendChild(g)
+                g
+            }
         }
     }
 
     override fun clipRect(left: Float, top: Float, right: Float, bottom: Float, clipOp: ClipOp) {
         if (!hasTarget()) return
         if (clipOp == ClipOp.Difference) {
-            val host = hostElement ?: return
-            val l = left + currentTx
-            val r = right + currentTx
-            val b = if (bottom > 0f) bottom + currentTy else 16f
-            val poly = "polygon(0 0, ${l}px 0, ${l}px ${b}px, ${r}px ${b}px, ${r}px 0, 100% 0, 100% 100%, 0 100%)"
-            host.style.setProperty("clip-path", poly)
+            val w = (right - left).coerceAtLeast(0f)
+            val h = (bottom - top).coerceAtLeast(0f)
+            if (w > 0f && h > 0f) {
+                val d = "M $left $top H $right V $bottom H $left Z"
+                pendingSvgOps.add(PendingSvgOp.DifferenceMask(d, currentTx, currentTy))
+            }
         } else {
             pushLayerClipOutline(
                 Outline.Rectangle(Rect(left, top, right, bottom)),
@@ -299,7 +354,22 @@ class DomCanvas(
 
     override fun clipPath(path: Path, clipOp: ClipOp) {
         if (!hasTarget()) return
-        pushLayerClipOutline(Outline.Generic(path), IntSize.Zero)
+        if (clipOp == ClipOp.Difference) {
+            val domPath = path as? DomPath ?: return
+            val d = domPath.toSvgPathData()
+            if (d.isNotBlank()) {
+                pendingSvgOps.add(
+                    PendingSvgOp.DifferenceMask(
+                        pathData = d,
+                        tx = currentTx,
+                        ty = currentTy,
+                        evenOdd = domPath.fillType == PathFillType.EvenOdd,
+                    )
+                )
+            }
+        } else {
+            pushLayerClipOutline(Outline.Generic(path), IntSize.Zero)
+        }
     }
 
     private fun targetContainer(): Element {
@@ -332,14 +402,20 @@ class DomCanvas(
     private fun applyFullElementSolidFill(host: HTMLElement, color: Color) {
         val css = color.toCssRgba()
         val existingImage = host.style.backgroundImage.trim()
-        if (existingImage.isNotEmpty() && existingImage != "none") {
-            if (color.alpha >= 0.999f) {
+        val existingBg = host.style.backgroundColor.trim()
+        val hasExistingSolid = existingBg.isNotEmpty() &&
+            existingBg != "transparent" &&
+            existingBg != "rgba(0, 0, 0, 0)"
+        if (color.alpha >= 0.999f) {
+            if (existingImage.isNotEmpty() && existingImage != "none") {
                 host.style.backgroundImage = ""
                 host.removeAttribute("data-luta-gradient")
-                host.style.backgroundColor = css
-            } else {
-                host.style.backgroundImage = "linear-gradient($css, $css), $existingImage"
             }
+            host.style.backgroundColor = css
+        } else if (existingImage.isNotEmpty() && existingImage != "none") {
+            host.style.backgroundImage = "linear-gradient($css, $css), $existingImage"
+        } else if (hasExistingSolid) {
+            host.style.backgroundImage = "linear-gradient($css, $css)"
         } else {
             host.style.backgroundColor = css
         }
@@ -506,11 +582,26 @@ class DomCanvas(
         if (!hasTarget()) return
         if (suppressEditableText) return
         if (paint.blendMode == BlendMode.Clear) return
+        val x1 = p1.x + currentTx
+        val y1 = p1.y + currentTy
+        val x2 = p2.x + currentTx
+        val y2 = p2.y + currentTy
+        if (paint.pathEffect == null && paint.colorFilter == null && (paint.strokeMiterLimit <= 0f || paint.strokeMiterLimit == 4f)) {
+            val stroke = resolveSvgPaintValue(paint)
+            val sw = if (paint.strokeWidth > 0f) paint.strokeWidth else 1f
+            val cap = when (paint.strokeCap) {
+                StrokeCap.Round -> "round"
+                StrokeCap.Square -> "square"
+                else -> "butt"
+            }
+            appendSvgLineFastJs(targetContainer(), x1.toDouble(), y1.toDouble(), x2.toDouble(), y2.toDouble(), stroke, sw.toDouble(), cap)
+            return
+        }
         val line = document.createElementNS(SVG_NS, "line")
-        line.setAttribute("x1", (p1.x + currentTx).toString())
-        line.setAttribute("y1", (p1.y + currentTy).toString())
-        line.setAttribute("x2", (p2.x + currentTx).toString())
-        line.setAttribute("y2", (p2.y + currentTy).toString())
+        line.setAttribute("x1", x1.toString())
+        line.setAttribute("y1", y1.toString())
+        line.setAttribute("x2", x2.toString())
+        line.setAttribute("y2", y2.toString())
         applyStrokeAttrs(line, paint)
         targetContainer().appendChild(line)
     }
@@ -559,9 +650,9 @@ class DomCanvas(
         } else {
             0.5f
         }
-        val isFullElement = (pendingSvgOps.isEmpty() && !isCheckbox && currentTx == 0f && currentTy == 0f && left <= maxInset && top <= maxInset && (hostW <= 0.0 || right >= (hostW - maxInset - 1.5).toFloat()) && (hostH <= 0.0 || bottom >= (hostH - maxInset - 1.5).toFloat()))
+        val isFullElement = (!hasNonHostSvgOps() && !isCheckbox && currentTx == 0f && currentTy == 0f && left <= maxInset && top <= maxInset && (hostW <= 0.0 || right >= (hostW - maxInset - 1.5).toFloat()) && (hostH <= 0.0 || bottom >= (hostH - maxInset - 1.5).toFloat()))
         val shaderGradient = paint.shader?.domShader?.cssGradient
-        if (shaderGradient != null) {
+        if (shaderGradient != null && !hasNonHostSvgOps()) {
             if (isFullElement) {
                 applyFullElementShaderGradient(host, shaderGradient)
             } else {
@@ -589,13 +680,11 @@ class DomCanvas(
             rect.setAttribute("y", (top + currentTy).toString())
             rect.setAttribute("width", w.toString())
             rect.setAttribute("height", h.toString())
-            if (paint.color != Color.Unspecified) {
-                if (paint.style == PaintingStyle.Stroke) {
-                    applyStrokeAttrs(rect, paint)
-                } else {
-                    rect.setAttribute("fill", paint.color.toCssRgba())
-                    rect.setAttribute("stroke", "none")
-                }
+            if (paint.style == PaintingStyle.Stroke) {
+                applyStrokeAttrs(rect, paint)
+            } else {
+                rect.setAttribute("fill", resolveSvgPaintValue(paint))
+                rect.setAttribute("stroke", "none")
             }
             targetContainer().appendChild(rect)
             return
@@ -656,9 +745,9 @@ class DomCanvas(
         } else {
             0.5f
         }
-        val isFullElement = (pendingSvgOps.isEmpty() && !isCheckbox && currentTx == 0f && currentTy == 0f && left <= maxInset && top <= maxInset && (hostW <= 0.0 || right >= (hostW - maxInset - 1.5).toFloat()) && (hostH <= 0.0 || bottom >= (hostH - maxInset - 1.5).toFloat()))
+        val isFullElement = (!hasNonHostSvgOps() && !isCheckbox && currentTx == 0f && currentTy == 0f && left <= maxInset && top <= maxInset && (hostW <= 0.0 || right >= (hostW - maxInset - 1.5).toFloat()) && (hostH <= 0.0 || bottom >= (hostH - maxInset - 1.5).toFloat()))
         val shaderGradient = paint.shader?.domShader?.cssGradient
-        if (shaderGradient != null) {
+        if (shaderGradient != null && !hasNonHostSvgOps()) {
             if (isFullElement) {
                 applyFullElementShaderGradient(host, shaderGradient)
                 host.style.borderRadius = "${radiusX}px"
@@ -691,13 +780,11 @@ class DomCanvas(
             rect.setAttribute("height", h.toString())
             rect.setAttribute("rx", radiusX.coerceAtLeast(0f).toString())
             rect.setAttribute("ry", radiusY.coerceAtLeast(0f).toString())
-            if (paint.color != Color.Unspecified) {
-                if (paint.style == PaintingStyle.Stroke) {
-                    applyStrokeAttrs(rect, paint)
-                } else {
-                    rect.setAttribute("fill", paint.color.toCssRgba())
-                    rect.setAttribute("stroke", "none")
-                }
+            if (paint.style == PaintingStyle.Stroke) {
+                applyStrokeAttrs(rect, paint)
+            } else {
+                rect.setAttribute("fill", resolveSvgPaintValue(paint))
+                rect.setAttribute("stroke", "none")
             }
             targetContainer().appendChild(rect)
             return
@@ -1047,18 +1134,111 @@ class DomCanvas(
         }
 
         // Path 2: Raster image (decoded PNG/JPEG/WebP/GIF data URL or network URL)
-        val host = hostElement ?: return
         val url = domImage.sourceUrl ?: return
+        val effSrcW = if (srcSize.width > 0) srcSize.width else domImage.width.coerceAtLeast(1)
+        val effSrcH = if (srcSize.height > 0) srcSize.height else domImage.height.coerceAtLeast(1)
+        val isCroppedSrc = srcOffset.x != 0 || srcOffset.y != 0 ||
+            (domImage.width > 0 && effSrcW < domImage.width) ||
+            (domImage.height > 0 && effSrcH < domImage.height)
+        val dstX = dstOffset.x.toFloat() + currentTx
+        val dstY = dstOffset.y.toFloat() + currentTy
+        val host = hostElement
+
+        if (hasNonHostSvgOps() || host == null) {
+            // Render inside SVG targetContainer() so active clipRect / clipPath / scale / rotate / saveLayer ops apply.
+            val container = targetContainer()
+            val imgEl = document.createElementNS(SVG_NS, "image")
+            imgEl.setAttribute("data-luta-img", "true")
+            imgEl.setAttribute("href", url)
+            imgEl.setAttribute("preserveAspectRatio", "none")
+            val w = if (dstSize.width > 0) dstSize.width.toFloat() else domImage.width.toFloat().coerceAtLeast(1f)
+            val h = if (dstSize.height > 0) dstSize.height.toFloat() else domImage.height.toFloat().coerceAtLeast(1f)
+            if (isCroppedSrc && domImage.width > 0 && domImage.height > 0) {
+                val clipId = "luta-img-clip-${++globalClipIdCounter}"
+                val svgRoot = svgBuffer ?: getOrCreateSvg(host ?: return)
+                val defs = getOrCreateDefs(svgRoot)
+                val cp = document.createElementNS(SVG_NS, "clipPath")
+                cp.setAttribute("id", clipId)
+                val clipRectEl = document.createElementNS(SVG_NS, "rect")
+                clipRectEl.setAttribute("x", dstX.toString())
+                clipRectEl.setAttribute("y", dstY.toString())
+                clipRectEl.setAttribute("width", w.toString())
+                clipRectEl.setAttribute("height", h.toString())
+                cp.appendChild(clipRectEl)
+                defs.appendChild(cp)
+
+                val sx = w / effSrcW.toFloat()
+                val sy = h / effSrcH.toFloat()
+                imgEl.setAttribute("x", (dstX - srcOffset.x.toFloat() * sx).toString())
+                imgEl.setAttribute("y", (dstY - srcOffset.y.toFloat() * sy).toString())
+                imgEl.setAttribute("width", (domImage.width.toFloat() * sx).toString())
+                imgEl.setAttribute("height", (domImage.height.toFloat() * sy).toString())
+                val g = document.createElementNS(SVG_NS, "g")
+                g.setAttribute("clip-path", "url(#$clipId)")
+                if (paint.alpha < 1f) g.setAttribute("opacity", paint.alpha.toString())
+                createColorFilterId(paint.colorFilter, includeTintMatrix = true)?.let { fid ->
+                    g.setAttribute("filter", "url(#$fid)")
+                }
+                g.appendChild(imgEl)
+                container.appendChild(g)
+            } else {
+                imgEl.setAttribute("x", dstX.toString())
+                imgEl.setAttribute("y", dstY.toString())
+                imgEl.setAttribute("width", w.toString())
+                imgEl.setAttribute("height", h.toString())
+                if (paint.alpha < 1f) imgEl.setAttribute("opacity", paint.alpha.toString())
+                createColorFilterId(paint.colorFilter, includeTintMatrix = true)?.let { fid ->
+                    imgEl.setAttribute("filter", "url(#$fid)")
+                }
+                container.appendChild(imgEl)
+            }
+            return
+        }
+
         val imgFilterId = createColorFilterId(paint.colorFilter, includeTintMatrix = true)
+        if (isCroppedSrc && domImage.width > 0 && domImage.height > 0 && dstSize.width > 0 && dstSize.height > 0) {
+            val sx = dstSize.width.toFloat() / effSrcW.toFloat()
+            val sy = dstSize.height.toFloat() / effSrcH.toFloat()
+            val clipBox = (document.createElement("div") as HTMLElement).also { box ->
+                box.setAttribute("data-luta-img", "true")
+                box.style.position = "absolute"
+                box.style.left = "${dstX}px"
+                box.style.top = "${dstY}px"
+                box.style.width = "${dstSize.width}px"
+                box.style.height = "${dstSize.height}px"
+                box.style.setProperty("overflow", "clip")
+                box.style.setProperty("pointer-events", "none")
+                if (paint.alpha < 1f) box.style.opacity = paint.alpha.toString()
+                if (imgFilterId != null) box.style.setProperty("filter", "url(#$imgFilterId)")
+            }
+            val img = (document.createElement("img") as HTMLImageElement).also {
+                it.style.position = "absolute"
+                it.style.left = "${-srcOffset.x.toFloat() * sx}px"
+                it.style.top = "${-srcOffset.y.toFloat() * sy}px"
+                it.style.width = "${domImage.width.toFloat() * sx}px"
+                it.style.height = "${domImage.height.toFloat() * sy}px"
+                it.style.objectFit = "fill"
+                it.style.setProperty("pointer-events", "none")
+                it.draggable = false
+                it.src = url
+                it.setAttribute("decoding", "sync")
+                it.alt = ""
+            }
+            clipBox.appendChild(img)
+            insertBeforeChildNodes(host, clipBox)
+            return
+        }
+
         val img = (document.createElement("img") as HTMLImageElement).also {
             it.setAttribute("data-luta-img", "true")
             it.style.position = "absolute"
-            it.style.left = "${dstOffset.x + currentTx}px"
-            it.style.top = "${dstOffset.y + currentTy}px"
+            it.style.left = "${dstX}px"
+            it.style.top = "${dstY}px"
             it.style.width = if (dstSize.width > 0) "${dstSize.width}px" else "100%"
             it.style.height = if (dstSize.height > 0) "${dstSize.height}px" else "100%"
             it.style.objectFit = "fill"
             it.style.setProperty("pointer-events", "none")
+            it.draggable = false
             if (paint.alpha < 1f) {
                 it.style.opacity = paint.alpha.toString()
             }
@@ -1069,7 +1249,6 @@ class DomCanvas(
             it.setAttribute("decoding", "sync")
             insertBeforeChildNodes(host, it)
         }
-        // Keep img reference used cleanly
         img.alt = ""
     }
 
@@ -1183,3 +1362,38 @@ class DomCanvas(
         }
     }
 }
+
+@Suppress("OPT_IN_USAGE")
+private fun appendSvgTransformGroupJs(parent: Element, transformCss: String): Element = js(
+    """(function() {
+        var g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+        g.setAttribute('transform', transformCss);
+        parent.appendChild(g);
+        return g;
+    })()"""
+)
+
+@Suppress("OPT_IN_USAGE")
+private fun appendSvgLineFastJs(
+    parent: Element,
+    x1: Double,
+    y1: Double,
+    x2: Double,
+    y2: Double,
+    stroke: String,
+    strokeWidth: Double,
+    lineCap: String,
+): Unit = js(
+    """{
+        var l = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+        l.setAttribute('x1', String(x1));
+        l.setAttribute('y1', String(y1));
+        l.setAttribute('x2', String(x2));
+        l.setAttribute('y2', String(y2));
+        l.setAttribute('fill', 'none');
+        l.setAttribute('stroke', stroke);
+        l.setAttribute('stroke-width', String(strokeWidth));
+        l.setAttribute('stroke-linecap', lineCap);
+        parent.appendChild(l);
+    }"""
+)

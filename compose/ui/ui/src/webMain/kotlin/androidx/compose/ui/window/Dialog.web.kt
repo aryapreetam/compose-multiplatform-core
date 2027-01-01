@@ -100,6 +100,8 @@ actual fun Dialog(
             hasScrim = true,
             scrimColor = properties.scrimColor,
             isDialog = true,
+            usePlatformInsets = properties.usePlatformInsets,
+            useSoftwareKeyboardInset = properties.useSoftwareKeyboardInset,
         ),
         content = content
     )

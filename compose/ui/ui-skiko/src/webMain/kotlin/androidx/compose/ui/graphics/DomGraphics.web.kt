@@ -516,13 +516,25 @@ internal object DomGraphics : PlatformGraphics {
         image: ImageBitmap,
         tileModeX: TileMode,
         tileModeY: TileMode,
-    ): Shader = Shader(DomShader())
+    ): Shader {
+        DomDevDiagnostics.warnUnsupportedOnce(
+            apiKey = "DomGraphics.ImageShader",
+            message = "ImageShader is not supported by Luta's DOM/SVG renderer. Use Image(), HtmlElementView (<canvas>), or Engine.CANVAS."
+        )
+        return Shader(DomShader())
+    }
 
     override fun createCompositeShader(
         destination: Shader,
         source: Shader,
         blendMode: BlendMode,
-    ): Shader = Shader(DomShader())
+    ): Shader {
+        DomDevDiagnostics.warnUnsupportedOnce(
+            apiKey = "DomGraphics.CompositeShader",
+            message = "CompositeShader is not supported by Luta's DOM/SVG renderer. Use HtmlElementView (<canvas>) or Engine.CANVAS."
+        )
+        return Shader(DomShader())
+    }
 
     override fun transformShader(shader: Shader, matrix: Matrix): Shader {
         val base = shader.domShader
@@ -549,7 +561,14 @@ internal object DomGraphics : PlatformGraphics {
 
     override fun createBlurFilter(radius: Float): PlatformBlurFilter = DomBlurFilter(radius)
 
-    override fun setBlurFilter(paint: Paint, blur: PlatformBlurFilter?) {}
+    override fun setBlurFilter(paint: Paint, blur: PlatformBlurFilter?) {
+        if (blur != null) {
+            DomDevDiagnostics.warnUnsupportedOnce(
+                apiKey = "DomGraphics.BlurMaskFilter",
+                message = "Paint blur mask filter is not supported by Luta's DOM/SVG renderer. Use Modifier.blur() (RenderEffect) or Engine.CANVAS."
+            )
+        }
+    }
 
     override fun createTintColorFilter(color: Color, blendMode: BlendMode): PlatformColorFilter =
         DomColorFilter(tintColor = color, tintBlendMode = blendMode)

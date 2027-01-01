@@ -70,5 +70,12 @@ class ComposeViewportConfiguration internal constructor() {
      * it is recommended to disable inset handling entirely (`enableBrowserWindowInsets = false`) and
      * manage padding manually.
      */
+    internal var enableBrowserWindowInsetsExplicitlySet: Boolean = false
+        private set
+
     var enableBrowserWindowInsets: Boolean = false
+        set(value) {
+            field = value
+            enableBrowserWindowInsetsExplicitlySet = true
+        }
 }

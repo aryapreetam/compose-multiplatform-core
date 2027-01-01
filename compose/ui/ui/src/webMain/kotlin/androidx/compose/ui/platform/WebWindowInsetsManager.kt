@@ -77,6 +77,7 @@ private class WebWindowInsets(
 internal class WebWindowInsetsManager(
     private val densityProvider: () -> Density,
     canvas: Element,
+    private val enableVirtualKeyboardOverlay: Boolean = true,
     private val onInsetsChanged: () -> Unit = {},
 ) {
     private var canvasRect: DOMRect = canvas.getBoundingClientRect()
@@ -114,7 +115,7 @@ internal class WebWindowInsetsManager(
     }
 
     private fun initImeTracking(): EventTargetListener? {
-        return if (hasVirtualKeyboardApi) {
+        return if (hasVirtualKeyboardApi && enableVirtualKeyboardOverlay) {
             enableVirtualKeyboardOverlay()
             val vk = getVirtualKeyboard() ?: return null
             EventTargetListener(vk).apply {
@@ -124,6 +125,7 @@ internal class WebWindowInsetsManager(
             val vv = getVisualViewport() ?: return null
             EventTargetListener(vv).apply {
                 addDisposableEvent("resize") { readAndUpdateIme() }
+                addDisposableEvent("scroll") { readAndUpdateIme() }
             }
         }
     }
@@ -152,7 +154,7 @@ internal class WebWindowInsetsManager(
     }
 
     private fun readAndUpdateIme() {
-        val rawHeight = if (hasVirtualKeyboardApi) {
+        val rawHeight = if (hasVirtualKeyboardApi && enableVirtualKeyboardOverlay) {
             readVirtualKeyboardHeight()
         } else {
             readVisualViewportImeHeight()

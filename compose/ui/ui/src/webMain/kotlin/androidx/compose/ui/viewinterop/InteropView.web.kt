@@ -71,8 +71,28 @@ internal class DomWebInteropViewHolder<T : HTMLElement>(
         wrapper.style.height = "100%"
         wrapper.style.setProperty("overflow", "hidden")
         wrapper.style.setProperty("pointer-events", "auto")
+        wrapper.style.setProperty("touch-action", "auto")
         wrapper.addEventListener("pointerdown", { e -> e.stopPropagation() })
-        wrapper.addEventListener("wheel", { e -> e.stopPropagation() })
+        wrapper.addEventListener("wheel", { e ->
+            if (shouldInteropConsumeWheel(wrapper, e)) {
+                e.stopPropagation()
+            }
+        })
+        wrapper.addEventListener("touchstart", { e ->
+            if (isInteropInteractiveOrScrollable(wrapper, e.target)) {
+                e.stopPropagation()
+            }
+        })
+        wrapper.addEventListener("touchmove", { e ->
+            if (isInteropInteractiveOrScrollable(wrapper, e.target)) {
+                e.stopPropagation()
+            }
+        })
+        wrapper.addEventListener("touchend", { e ->
+            if (isInteropInteractiveOrScrollable(wrapper, e.target)) {
+                e.stopPropagation()
+            }
+        })
         interopElement.style.width = "100%"
         interopElement.style.height = "100%"
         interopElement.style.setProperty("pointer-events", "auto")
@@ -187,3 +207,50 @@ fun <T : HTMLElement> WebElementView(
 }
 
 internal class InteropViewGroup(val htmlElement: HTMLElement)
+
+@Suppress("OPT_IN_USAGE")
+private fun shouldInteropConsumeWheel(wrapper: HTMLElement, event: org.w3c.dom.events.Event): Boolean = js(
+    """(function() {
+        var dx = Number(event.deltaX) || 0;
+        var dy = Number(event.deltaY) || 0;
+        var el = event.target;
+        while (el && el !== wrapper.parentElement) {
+            if (el.nodeType === 1) {
+                var tag = el.tagName ? el.tagName.toLowerCase() : '';
+                if (tag === 'iframe' || tag === 'canvas' || tag === 'video') return true;
+                var cs = getComputedStyle(el);
+                if (dy !== 0 && (cs.overflowY === 'auto' || cs.overflowY === 'scroll')) {
+                    if (dy > 0 && el.scrollTop + el.clientHeight < el.scrollHeight - 1) return true;
+                    if (dy < 0 && el.scrollTop > 1) return true;
+                }
+                if (dx !== 0 && (cs.overflowX === 'auto' || cs.overflowX === 'scroll')) {
+                    if (dx > 0 && el.scrollLeft + el.clientWidth < el.scrollWidth - 1) return true;
+                    if (dx < 0 && el.scrollLeft > 1) return true;
+                }
+            }
+            el = el.parentElement;
+        }
+        return false;
+    })()"""
+)
+
+@Suppress("OPT_IN_USAGE")
+private fun isInteropInteractiveOrScrollable(wrapper: HTMLElement, target: org.w3c.dom.events.EventTarget?): Boolean = js(
+    """(function() {
+        var el = target;
+        while (el && el !== wrapper.parentElement) {
+            if (el.nodeType === 1) {
+                var tag = el.tagName ? el.tagName.toLowerCase() : '';
+                if (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'button' ||
+                    tag === 'a' || tag === 'video' || tag === 'audio' || tag === 'iframe' || tag === 'canvas') {
+                    return true;
+                }
+                var cs = getComputedStyle(el);
+                if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 1) return true;
+                if ((cs.overflowX === 'auto' || cs.overflowX === 'scroll') && el.scrollWidth > el.clientWidth + 1) return true;
+            }
+            el = el.parentElement;
+        }
+        return false;
+    })()"""
+)

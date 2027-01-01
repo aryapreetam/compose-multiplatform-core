@@ -184,7 +184,7 @@ private object KeyboardModifierMasks {
 
 internal val MouseEvent.composeButton get(): PointerButton? {
     when (type) {
-        "mousedown", "mouseup" -> Unit
+        "pointerdown", "pointerup", "mousedown", "mouseup" -> Unit
         else -> return null
     }
     return when (val buttonIndex = button.toInt()) {

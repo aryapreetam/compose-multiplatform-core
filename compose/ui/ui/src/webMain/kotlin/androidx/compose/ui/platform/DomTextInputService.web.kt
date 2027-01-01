@@ -28,6 +28,7 @@ import androidx.compose.ui.text.input.EditCommand
 import androidx.compose.ui.text.input.FinishComposingTextCommand
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.ImeOptions
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PlatformTextInputService
 import androidx.compose.ui.text.input.SetComposingTextCommand
@@ -406,8 +407,10 @@ internal class DomTextInputService(
             style.padding = "0px"
             style.margin = "0px"
             style.setProperty("pointer-events", "auto")
+            style.setProperty("touch-action", "auto")
             style.setProperty("user-select", "text")
             style.setProperty("-webkit-user-select", "text")
+            style.setProperty("-webkit-tap-highlight-color", "transparent")
             style.cursor = "text"
             style.setProperty("z-index", "2")
             style.opacity = "1"
@@ -629,6 +632,20 @@ internal class DomTextInputService(
             }
         })
 
+        el.addEventListener("beforeinput", { e ->
+            // On Android Gboard, backspace or autocorrect replacements occasionally arrive via
+            // beforeinput without standard keydown codes. Defer a microtask value check so the
+            // native edit lands first and is reconciled even if an Android IME suppresses input.
+            val inType = readInputType(e)
+            if (inType == "deleteContentBackward" || inType == "deleteWordBackward" || inType == "insertReplacementText") {
+                scheduleTimeoutZero {
+                    if (imeElement === el && !isComposing) {
+                        reconcileDomToCompose(el, inType)
+                    }
+                }
+            }
+        })
+
         // Zero-polling safety net for extensions or browser autofill mutating value without
         // invoking the JS setter or dispatching input.
         val valueAndSelectionCheck: (Event) -> Unit = {
@@ -762,6 +779,14 @@ internal class DomTextInputService(
         } else {
             el.removeAttribute("name")
         }
+        val autocapitalize = when (active.imeOptions.capitalization) {
+            KeyboardCapitalization.Characters -> "characters"
+            KeyboardCapitalization.Words -> "words"
+            KeyboardCapitalization.Sentences -> "sentences"
+            else -> "off"
+        }
+        el.setAttribute("autocapitalize", autocapitalize)
+        el.setAttribute("autocorrect", if (active.imeOptions.autoCorrect) "on" else "off")
         // Match Compose/Skia and prevent false-positive spellcheck underlines on non-English scripts.
         disableSpellcheck(el)
     }
@@ -841,10 +866,9 @@ internal class DomTextInputService(
         val captured = active.capturedStyle
         if (captured != null) {
             el.style.fontFamily = captured.fontFamily
-            el.style.fontSize = "${captured.fontSizePx}px"
+            applyIosSafeFontSizing(el, captured.fontSizePx, captured.lineHeightPx)
             el.style.fontWeight = captured.fontWeight
             el.style.fontStyle = captured.fontStyle
-            el.style.lineHeight = "${captured.lineHeightPx}px"
             el.style.letterSpacing = captured.letterSpacingCss
             el.style.textAlign = captured.textAlignCss
             applyColorCss(el, captured.colorCss)
@@ -869,10 +893,9 @@ internal class DomTextInputService(
             style = fallback.fontStyle,
             fallbackStack = DomFontRegistry.DEFAULT_FALLBACK_FONT_FAMILY,
         )
-        el.style.fontSize = "${fontSizePx}px"
+        applyIosSafeFontSizing(el, fontSizePx, lineHeightPx)
         el.style.fontWeight = (fallback.fontWeight?.weight ?: 400).toString()
         el.style.fontStyle = if (fallback.fontStyle == FontStyle.Italic) "italic" else "normal"
-        el.style.lineHeight = "${lineHeightPx}px"
         el.style.letterSpacing = letterSpacingCss
         el.style.textAlign = when (fallback.textAlign) {
             TextAlign.Center -> "center"
@@ -884,6 +907,30 @@ internal class DomTextInputService(
             else -> if (isRtl) "right" else "left"
         }
         applyColorCss(el, if (fallback.color.isSpecified) fallback.color.toCssRgba() else null)
+    }
+
+    private fun applyIosSafeFontSizing(el: HTMLElement, fontSizePx: Float, lineHeightPx: Float) {
+        // iOS Safari permanently auto-zooms the page whenever a focused <input>/<textarea>
+        // computes to < 16px. Render at 16px and scale down inversely on iOS touch browsers.
+        if (isIosTouchBrowser() && fontSizePx > 0f && fontSizePx < 16f) {
+            val scale = fontSizePx / 16f
+            val invPct = 100f / scale
+            el.style.fontSize = "16px"
+            el.style.lineHeight = "${lineHeightPx / scale}px"
+            el.style.setProperty("transform-origin", "top left")
+            el.style.transform = "scale($scale)"
+            el.style.width = "${invPct}%"
+            el.style.height = "${invPct}%"
+        } else {
+            el.style.fontSize = "${fontSizePx}px"
+            el.style.lineHeight = "${lineHeightPx}px"
+            el.style.transform = ""
+            el.style.setProperty("transform-origin", "")
+            if (imeMountWrapper != null && imeMountWrapper !== el) {
+                el.style.width = "100%"
+                el.style.height = "100%"
+            }
+        }
     }
 
     private fun applyColorCss(el: HTMLElement, colorCss: String?) {
@@ -1242,6 +1289,19 @@ private fun dispatchFormSubmit(form: HTMLElement): Unit = js(
             form.requestSubmit();
         } else {
             form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        }
+    })()"""
+)
+
+@Suppress("OPT_IN_USAGE")
+private fun isIosTouchBrowser(): Boolean = js(
+    """(function() {
+        try {
+            var ua = navigator.userAgent || '';
+            var isIos = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+            return Boolean(isIos);
+        } catch (_) {
+            return false;
         }
     })()"""
 )

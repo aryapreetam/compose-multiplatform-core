@@ -37,6 +37,8 @@ internal class NodeDomState(
     var initialized: Boolean = false,
     var drawDirty: Boolean = true,
     var layerInvalidated: Boolean = false,
+    var subtreeDirty: Boolean = true,
+    var layoutDirty: Boolean = true,
     var hasOwnLayer: Boolean = false,
     var hasLayerTransform: Boolean = false,
     var shadowOffsetX: Float = 0f,
@@ -52,8 +54,14 @@ internal class NodeDomState(
     var isCheckbox: Boolean = false,
     var isRadioButton: Boolean = false,
     var isSwitch: Boolean = false,
+    var hasBoundClick: Boolean = false,
     var lastBorderWidthPx: Float = 0f,
     var lastLayoutPlan: ContainerLayoutPlan? = null,
+    var lastPlanWidth: Int = -1,
+    var lastPlanHeight: Int = -1,
+    var lastPlanBorderWidthPx: Float = -1f,
+    var lastPlanEligible: Boolean = false,
+    var lastPlanChildBoxes: List<ChildBox>? = null,
     var lastFlowStyle: ChildFlowStyle? = null,
     var lastXorCircles: List<XorDstOverCircle>? = null,
 )
@@ -67,7 +75,7 @@ internal fun syncNodeElementAndSemantics(
     existing: HTMLElement?,
     state: NodeDomState,
     semanticsGeneration: Int,
-    lastPointerUpTimestamp: () -> Double,
+    wasPointerActivatedRecently: () -> Boolean,
     onRequestLayoutPass: () -> Unit,
 ): HTMLElement {
     val config = node.semanticsConfiguration
@@ -89,6 +97,11 @@ internal fun syncNodeElementAndSemantics(
         config?.contains(SemanticsActions.OnClick) == true
     val isInput = config?.contains(SemanticsProperties.EditableText) == true ||
         config?.contains(SemanticsActions.SetText) == true
+    val isFocusable = isButton || isClickable || isSlider || isInput ||
+        config?.contains(SemanticsProperties.Focused) == true ||
+        mergedConfig?.contains(SemanticsProperties.Focused) == true ||
+        config?.contains(SemanticsActions.RequestFocus) == true ||
+        mergedConfig?.contains(SemanticsActions.RequestFocus) == true
     val isDisabled = mergedConfig?.contains(SemanticsProperties.Disabled) == true ||
         config?.contains(SemanticsProperties.Disabled) == true
     val isDialog = config?.contains(SemanticsProperties.IsDialog) == true ||
@@ -103,8 +116,14 @@ internal fun syncNodeElementAndSemantics(
     state.lastSemanticsGen = semanticsGeneration
 
     fun bindSemanticsClick(el: HTMLElement) {
-        DomPointerBridge.bindNodeClick(el) {
-            if (window.performance.now() - lastPointerUpTimestamp() < 250.0) {
+        DomPointerBridge.bindNodeClick(el) { event ->
+            // Prevent child clicks from bubbling up to ancestor clickable cards/containers.
+            event.stopPropagation()
+            // Pointer-driven clicks are handled authoritatively by Compose's PointerInputEventProcessor.
+            // Only fall back to SemanticsActions.OnClick for non-pointer activations (assistive tech,
+            // keyboard Enter/Space on a focused <button>, or programmatic element.click()).
+            val isPointerClick = readClickDetail(event) > 0 || wasPointerActivatedRecently()
+            if (isPointerClick) {
                 return@bindNodeClick
             }
             val liveConfig = node.semanticsConfiguration
@@ -120,47 +139,101 @@ internal fun syncNodeElementAndSemantics(
                 ?: liveMerged?.getOrNull(SemanticsActions.OnClick)?.action?.invoke()
             onRequestLayoutPass()
         }
+        state.hasBoundClick = true
     }
 
-    val element = existing ?: run {
-        val tagName = if (isButton) "button" else "div"
-        (document.createElement(tagName) as HTMLElement).also { el ->
+    val desiredTag = if (isButton) "button" else "div"
+    val tagMismatch = existing != null && existing.tagName.lowercase() != desiredTag
+    val element = if (existing == null || tagMismatch) {
+        val created = (document.createElement(desiredTag) as HTMLElement).also { el ->
             el.setAttribute("data-luta-node", node.semanticsId.toString())
             el.style.position = "absolute"
             el.style.left = "0px"
             el.style.top = "0px"
             el.style.boxSizing = "border-box"
             el.style.padding = "0px"
-            if (isInput) {
-                el.setAttribute("role", "textbox")
-                el.style.cursor = if (isDisabled) "default" else "text"
-                el.style.setProperty("pointer-events", "auto")
-            } else if (isButton) {
-                el.setAttribute("type", "button")
+            if (isButton) {
                 el.style.border = "none"
-                el.style.outline = "none"
-                el.style.background = "transparent"
-                el.style.padding = "0px"
-                el.style.cursor = if (isDisabled) "default" else "pointer"
-                el.style.setProperty("pointer-events", "auto")
-                bindSemanticsClick(el)
-            } else if (isSlider) {
-                el.setAttribute("role", "slider")
-                el.style.cursor = if (isDisabled) "default" else "pointer"
-                el.style.setProperty("pointer-events", "auto")
-            } else if (isClickable) {
-                el.style.cursor = if (isDisabled) "default" else "pointer"
-                el.style.setProperty("pointer-events", "auto")
-                when {
-                    isCheckbox -> el.setAttribute("role", "checkbox")
-                    isRadioButton -> el.setAttribute("role", "radio")
-                    isSwitch -> el.setAttribute("role", "switch")
-                    isTab -> el.setAttribute("role", "tab")
-                }
-                bindSemanticsClick(el)
-            } else {
-                el.style.setProperty("pointer-events", "none")
+                el.style.backgroundColor = "transparent"
             }
+        }
+        if (existing != null) {
+            while (existing.firstChild != null) {
+                created.appendChild(existing.firstChild!!)
+            }
+            existing.parentElement?.replaceChild(created, existing)
+            state.initialized = false
+            state.drawDirty = true
+            state.lastLayoutPlan = null
+            state.lastFlowStyle = null
+            state.hasBoundClick = false
+        }
+        created
+    } else {
+        existing
+    }
+
+    // Keep data-luta-node synchronized even after LazyColumn / SubcomposeLayout node recycling.
+    val expectedId = node.semanticsId.toString()
+    if (element.getAttribute("data-luta-node") != expectedId) {
+        element.setAttribute("data-luta-node", expectedId)
+    }
+
+    if (isInput) {
+        if (state.hasBoundClick) {
+            DomPointerBridge.unbindNodeClick(element)
+            state.hasBoundClick = false
+        }
+        element.setAttribute("role", "textbox")
+        element.style.cursor = if (isDisabled) "default" else "text"
+        element.style.setProperty("pointer-events", "auto")
+    } else if (isButton) {
+        element.setAttribute("type", "button")
+        element.style.padding = "0px"
+        element.style.cursor = if (isDisabled) "default" else "pointer"
+        element.style.setProperty("pointer-events", "auto")
+        if (!state.hasBoundClick) {
+            bindSemanticsClick(element)
+        }
+    } else if (isSlider) {
+        if (state.hasBoundClick) {
+            DomPointerBridge.unbindNodeClick(element)
+            state.hasBoundClick = false
+        }
+        element.setAttribute("role", "slider")
+        element.style.cursor = if (isDisabled) "default" else "pointer"
+        element.style.setProperty("pointer-events", "auto")
+    } else if (isClickable) {
+        element.style.cursor = if (isDisabled) "default" else "pointer"
+        element.style.setProperty("pointer-events", "auto")
+        when {
+            isCheckbox -> element.setAttribute("role", "checkbox")
+            isRadioButton -> element.setAttribute("role", "radio")
+            isSwitch -> element.setAttribute("role", "switch")
+            isTab -> element.setAttribute("role", "tab")
+        }
+        if (!state.hasBoundClick) {
+            bindSemanticsClick(element)
+        }
+    } else {
+        if (state.hasBoundClick) {
+            DomPointerBridge.unbindNodeClick(element)
+            state.hasBoundClick = false
+        }
+        element.style.cursor = ""
+        element.style.setProperty("pointer-events", "none")
+    }
+
+    if (isFocusable && !isDisabled && !isButton) {
+        element.tabIndex = 0
+    } else if (!isButton && element.hasAttribute("tabindex")) {
+        element.removeAttribute("tabindex")
+    }
+    if (isButton) {
+        if (isDisabled) {
+            element.setAttribute("disabled", "")
+        } else {
+            element.removeAttribute("disabled")
         }
     }
 
@@ -235,18 +308,12 @@ internal fun syncNodeElementAndSemantics(
         }
         element.setAttribute("aria-checked", isChecked.toString())
         element.setAttribute("data-luta-checked", isChecked.toString())
-        element.style.border = "none"
-        element.style.outline = "none"
-        element.style.background = "transparent"
     } else if (isRadioButton) {
         element.setAttribute("role", "radio")
         val selected = mergedConfig?.getOrNull(SemanticsProperties.Selected)
             ?: config?.getOrNull(SemanticsProperties.Selected) ?: false
         element.setAttribute("aria-checked", selected.toString())
         element.setAttribute("data-luta-checked", selected.toString())
-        element.style.border = "none"
-        element.style.outline = "none"
-        element.style.background = "transparent"
     } else if (isSwitch) {
         element.setAttribute("role", "switch")
         val toggleState = mergedConfig?.getOrNull(SemanticsProperties.ToggleableState)
@@ -254,9 +321,6 @@ internal fun syncNodeElementAndSemantics(
         val isChecked = toggleState == ToggleableState.On
         element.setAttribute("aria-checked", isChecked.toString())
         element.setAttribute("data-luta-checked", isChecked.toString())
-        element.style.border = "none"
-        element.style.outline = "none"
-        element.style.background = "transparent"
     } else if (isTab) {
         element.setAttribute("role", "tab")
         val selected = mergedConfig?.getOrNull(SemanticsProperties.Selected)
@@ -334,3 +398,7 @@ internal fun syncNodeElementAndSemantics(
 
     return element
 }
+
+@Suppress("OPT_IN_USAGE")
+private fun readClickDetail(event: org.w3c.dom.events.Event): Int =
+    js("(typeof event.detail === 'number' ? event.detail : 0) | 0")

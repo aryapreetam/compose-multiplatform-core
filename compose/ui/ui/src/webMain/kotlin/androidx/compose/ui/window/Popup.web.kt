@@ -81,6 +81,8 @@ actual class PopupProperties @ExperimentalComposeUiApi constructor(
         private set
     internal var isDialog: Boolean = false
         private set
+    internal var useSoftwareKeyboardInset: Boolean = true
+        private set
 
     @OptIn(ExperimentalComposeUiApi::class)
     constructor(
@@ -143,18 +145,21 @@ actual class PopupProperties @ExperimentalComposeUiApi constructor(
         hasScrim: Boolean,
         scrimColor: Color?,
         isDialog: Boolean = false,
+        usePlatformInsets: Boolean = true,
+        useSoftwareKeyboardInset: Boolean = true,
     ) : this(
         focusable = focusable,
         dismissOnBackPress = dismissOnBackPress,
         dismissOnClickOutside = dismissOnClickOutside,
         clippingEnabled = clippingEnabled,
         usePlatformDefaultWidth = false,
-        usePlatformInsets = true,
+        usePlatformInsets = usePlatformInsets,
         consumePointerInputOutside = focusable,
     ) {
         this.hasScrim = hasScrim
         this.scrimColor = scrimColor
         this.isDialog = isDialog
+        this.useSoftwareKeyboardInset = useSoftwareKeyboardInset
     }
 
     @OptIn(ExperimentalComposeUiApi::class)
@@ -262,6 +267,7 @@ actual fun Popup(
     val density = LocalDensity.current
     val layoutDirection = LocalLayoutDirection.current
     val windowInfo = LocalWindowInfo.current
+    val parentWindowInsets = androidx.compose.ui.platform.LocalPlatformWindowInsets.current
     val currentSystemTheme by rememberUpdatedState(LocalSystemTheme.current)
     val parentComposition = rememberCompositionContext()
     val parentNavOwner = LocalNavigationEventDispatcherOwner.current
@@ -315,26 +321,40 @@ actual fun Popup(
             style.top = "0px"
             style.zIndex = overlayZ.toString()
             style.setProperty("pointer-events", "auto")
+            style.setProperty("-webkit-tap-highlight-color", "transparent")
+            style.setProperty("-webkit-touch-callout", "none")
+            if (properties.hasScrim || properties.focusable) {
+                style.setProperty("touch-action", "none")
+                style.setProperty("overscroll-behavior", "none")
+            }
             if (needsAnchorBeforeShow && anchorBoundsState.value == null) {
                 style.visibility = "hidden"
             }
             addEventListener("pointerdown", { it.stopPropagation() })
+            addEventListener("wheel", { it.stopPropagation() })
         }
 
-        // Backdrop listener: only block underlying clicks when focusable or scrim is requested.
-        // Non-focusable overlays (e.g. hover tooltips) observe outside clicks passively without
-        // intercepting clicks on the underlying anchor button.
+        // Backdrop listener: only block underlying clicks/scrolls when focusable or scrim is requested.
+        // Dismiss on click-up (matching pointerdown + pointerup on backdrop) so mobile touches never
+        // ghost-tap through to controls underneath the dismissed dialog.
         var backdropDiv: HTMLElement? = null
         var passiveOutsideClickListener: ((org.w3c.dom.events.Event) -> Unit)? = null
         if (properties.hasScrim || (properties.dismissOnClickOutside && properties.focusable)) {
+            var backdropDownPointerId: Int? = null
+            var dismissedOnBackdropUp = false
             backdropDiv = (document.createElement("div") as HTMLElement).apply {
                 setAttribute("data-luta-popup-backdrop", "true")
                 style.position = "fixed"
-                style.left = "0px"
                 style.top = "0px"
-                style.width = "100vw"
-                style.height = "100vh"
+                style.right = "0px"
+                style.bottom = "0px"
+                style.left = "0px"
+                style.width = "100%"
+                style.height = "100%"
                 style.zIndex = backdropZ.toString()
+                style.setProperty("touch-action", "none")
+                style.setProperty("overscroll-behavior", "none")
+                style.setProperty("-webkit-tap-highlight-color", "transparent")
                 val resolvedScrim = properties.scrimColor
                 style.background = when {
                     !properties.hasScrim -> "transparent"
@@ -349,10 +369,41 @@ actual fun Popup(
                 style.setProperty("pointer-events", "auto")
                 addEventListener("pointerdown", { e ->
                     e.stopPropagation()
-                    if (properties.dismissOnClickOutside) {
+                    backdropDownPointerId = readPopupPointerId(e)
+                    dismissedOnBackdropUp = false
+                })
+                addEventListener("pointerup", { e ->
+                    e.stopPropagation()
+                    val pid = readPopupPointerId(e)
+                    if (backdropDownPointerId == pid && properties.dismissOnClickOutside) {
+                        dismissedOnBackdropUp = true
                         currentOnDismiss?.invoke()
                     }
+                    backdropDownPointerId = null
                 })
+                addEventListener("pointercancel", {
+                    backdropDownPointerId = null
+                    dismissedOnBackdropUp = false
+                })
+                addNonPassivePopupListener(this, "touchend") { e ->
+                    e.stopPropagation()
+                    if (dismissedOnBackdropUp && isPopupEventCancelable(e)) {
+                        e.preventDefault()
+                    }
+                    dismissedOnBackdropUp = false
+                }
+                addNonPassivePopupListener(this, "touchmove") { e ->
+                    e.stopPropagation()
+                    if (isPopupEventCancelable(e)) {
+                        e.preventDefault()
+                    }
+                }
+                addNonPassivePopupListener(this, "wheel") { e ->
+                    e.stopPropagation()
+                    if (isPopupEventCancelable(e)) {
+                        e.preventDefault()
+                    }
+                }
             }
             rootContainer.appendChild(backdropDiv)
         } else if (properties.dismissOnClickOutside) {
@@ -397,7 +448,16 @@ actual fun Popup(
             rootContainer = overlayDiv,
             density = density,
             isPopup = true,
+            isModalOverlay = properties.hasScrim || properties.focusable,
             initialLayoutDirection = layoutDirection,
+            onEscapeBackFallback = if (properties.dismissOnBackPress) {
+                {
+                    currentOnDismiss?.invoke()
+                    currentOnDismiss != null
+                }
+            } else {
+                null
+            },
         )
 
         fun updatePosition(width: Int, height: Int) {
@@ -440,10 +500,14 @@ actual fun Popup(
             ProvideCommonCompositionLocals(
                 owner = popupOwner,
                 content = {
+                    val popupWindowInsets = parentWindowInsets.excluding(
+                        safeInsets = !properties.usePlatformInsets,
+                        ime = !properties.useSoftwareKeyboardInset,
+                    )
                     val baseProviders = buildList {
                         add(LocalActiveClipEventsTarget provides { overlayDiv })
                         add(LocalDomRootContainer provides rootContainer)
-                        add(androidx.compose.ui.platform.LocalPlatformWindowInsets provides androidx.compose.ui.platform.EmptyPlatformWindowInsets)
+                        add(androidx.compose.ui.platform.LocalPlatformWindowInsets provides popupWindowInsets)
                         add(LocalSystemTheme provides currentSystemTheme)
                         add(LocalLayoutDirection provides layoutDirection)
                         if (parentInternalNavOwner != null) {
@@ -481,10 +545,25 @@ actual fun Popup(
         }
     }
 
-    LaunchedEffect(anchorBoundsState.value) {
+    LaunchedEffect(anchorBoundsState.value, windowInfo.containerSize) {
         onAnchorChanged.value?.invoke()
     }
 }
+
+@Suppress("OPT_IN_USAGE")
+private fun readPopupPointerId(event: org.w3c.dom.events.Event): Int =
+    kotlin.js.js("(typeof event.pointerId === 'number' ? event.pointerId : 0) | 0")
+
+@Suppress("OPT_IN_USAGE")
+private fun isPopupEventCancelable(event: org.w3c.dom.events.Event): Boolean =
+    kotlin.js.js("Boolean(event && event.cancelable)")
+
+@Suppress("OPT_IN_USAGE")
+private fun addNonPassivePopupListener(
+    target: HTMLElement,
+    type: String,
+    handler: (org.w3c.dom.events.Event) -> Unit,
+): Unit = kotlin.js.js("target.addEventListener(type, handler, { passive: false })")
 
 private class DomBackClickEventHandler(
     compositeKey: androidx.compose.runtime.CompositeKeyHashCode,

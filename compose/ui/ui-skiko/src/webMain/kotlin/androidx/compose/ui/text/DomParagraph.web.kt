@@ -20,18 +20,24 @@ import androidx.annotation.IntRange
 import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Canvas
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.DomCanvas
+import androidx.compose.ui.graphics.DomDevDiagnostics
 import androidx.compose.ui.graphics.DomTextPaintStyle
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.domShader
 import androidx.compose.ui.graphics.drawscope.DrawStyle
+import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.isSpecified
 import androidx.compose.ui.graphics.toCssRgba
+import androidx.compose.ui.text.font.DomFontRegistry
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -285,6 +291,7 @@ private data class LineMetrics(
 class DomParagraph(
     val text: String,
     val style: TextStyle,
+    val annotations: List<AnnotatedString.Range<out AnnotatedString.Annotation>> = emptyList(),
     val maxLines: Int = Int.MAX_VALUE,
     val constraints: Constraints = Constraints(),
     val overflow: TextOverflow = TextOverflow.Clip,
@@ -297,6 +304,9 @@ class DomParagraph(
     private val isRtlParagraph: Boolean = paragraphDirection == ResolvedTextDirection.Rtl
     private val safeMaxLines: Int = maxLines.coerceAtLeast(1)
 
+    private val resolvedSpanStyles: List<AnnotatedString.Range<SpanStyle>> =
+        extractSpanStyles(annotations, text.length)
+
     private val sortedPlaceholders: List<IndexedValue<AnnotatedString.Range<Placeholder>>> =
         placeholders
             .withIndex()
@@ -304,6 +314,7 @@ class DomParagraph(
             .sortedBy { it.value.start }
 
     private val hasPlaceholders: Boolean = sortedPlaceholders.isNotEmpty()
+    private val hasSpanStyles: Boolean = resolvedSpanStyles.isNotEmpty()
     private val layoutLines: List<LineMetrics>
     private val computedPlaceholderRects: List<Rect?>
 
@@ -331,7 +342,7 @@ class DomParagraph(
         get() = computedPlaceholderRects
 
     init {
-        val (computedMaxW, computedMinW) = computeIntrinsicWidths(text, style, placeholders, density)
+        val (computedMaxW, computedMinW) = computeIntrinsicWidths(text, style, resolvedSpanStyles, placeholders, density)
         maxIntrinsicWidth = computedMaxW
         minIntrinsicWidth = computedMinW
 
@@ -838,7 +849,7 @@ class DomParagraph(
     }
 
     override fun paint(canvas: Canvas, color: Color, shadow: Shadow?, textDecoration: TextDecoration?) {
-        paint(canvas, color, shadow, textDecoration, null, BlendMode.SrcOver)
+        paintInternal(canvas, color, style.brush, 1f, shadow, textDecoration, null, BlendMode.SrcOver)
     }
 
     override fun paint(
@@ -849,8 +860,46 @@ class DomParagraph(
         drawStyle: DrawStyle?,
         blendMode: BlendMode
     ) {
+        paintInternal(canvas, color, style.brush, 1f, shadow, textDecoration, drawStyle, blendMode)
+    }
+
+    override fun paint(
+        canvas: Canvas,
+        brush: Brush,
+        alpha: Float,
+        shadow: Shadow?,
+        textDecoration: TextDecoration?,
+        drawStyle: DrawStyle?,
+        blendMode: BlendMode
+    ) {
+        paintInternal(canvas, Color.Unspecified, brush, alpha, shadow, textDecoration, drawStyle, blendMode)
+    }
+
+    private fun resolveBrushCssGradient(brush: Brush?, targetWidth: Float, targetHeight: Float): String? {
+        val sb = brush as? ShaderBrush ?: return null
+        val shader = sb.createShader(Size(max(targetWidth, 1f), max(targetHeight, 1f)))
+        return shader.domShader?.cssGradient
+    }
+
+    private fun paintInternal(
+        canvas: Canvas,
+        color: Color,
+        brush: Brush?,
+        brushAlpha: Float,
+        shadow: Shadow?,
+        textDecoration: TextDecoration?,
+        drawStyle: DrawStyle?,
+        blendMode: BlendMode,
+    ) {
         val domCanvas = canvas as? DomCanvas ?: return
         val host = domCanvas.hostElement ?: return
+
+        if (drawStyle != null && drawStyle != Fill) {
+            DomDevDiagnostics.warnUnsupportedOnce(
+                apiKey = "DomParagraph.DrawStyle.Stroke",
+                message = "TextStyle drawStyle=Stroke is not natively rendered by Luta's DOM text backend; rendering filled text. Use HtmlElementView (<canvas>) or Engine.CANVAS."
+            )
+        }
 
         val cssAlign = when (style.textAlign) {
             TextAlign.Center -> "center"
@@ -865,8 +914,13 @@ class DomParagraph(
         val cssFontWeight = DomTextMeasurer.cssFontWeight(style.fontWeight)
         val cssFontStyle = DomTextMeasurer.cssFontStyle(style.fontStyle)
         val cssLetterSpacing = DomTextMeasurer.resolvedLetterSpacingCss(style)
+
+        val brushSolidColor = (brush as? SolidColor)?.value?.let { c ->
+            if (brushAlpha < 1f) c.copy(alpha = c.alpha * brushAlpha) else c
+        }
         val resolvedColor = when {
             color.isSpecified -> color
+            brushSolidColor != null && brushSolidColor.isSpecified -> brushSolidColor
             style.color.isSpecified -> style.color
             else -> Color.Unspecified
         }
@@ -951,8 +1005,52 @@ class DomParagraph(
             span.style.setProperty("text-overflow", "clip")
         }
 
-        if (resolvedColorCss != null) {
-            span.style.color = resolvedColorCss
+        val cssGradient = if (brush is ShaderBrush) {
+            resolveBrushCssGradient(brush, boxWidth, height).also { resolved ->
+                if (resolved == null) {
+                    DomDevDiagnostics.warnUnsupportedOnce(
+                        apiKey = "DomParagraph.Brush.UnsupportedShader",
+                        message = "Non-gradient ShaderBrush on text is not supported by Luta's DOM text backend; falling back to solid color."
+                    )
+                }
+            }
+        } else {
+            null
+        }
+
+        if (cssGradient != null) {
+            span.style.setProperty("background-image", cssGradient)
+            span.style.setProperty("background-clip", "text")
+            span.style.setProperty("-webkit-background-clip", "text")
+            span.style.setProperty("-webkit-text-fill-color", "transparent")
+            span.style.color = "transparent"
+            span.style.opacity = if (brushAlpha < 1f) brushAlpha.toString() else ""
+        } else {
+            span.style.removeProperty("background-image")
+            span.style.removeProperty("background-clip")
+            span.style.removeProperty("-webkit-background-clip")
+            span.style.removeProperty("-webkit-text-fill-color")
+            span.style.opacity = ""
+            if (resolvedColorCss != null) {
+                span.style.color = resolvedColorCss
+            } else if (brush != null) {
+                span.style.color = Color.Black.copy(alpha = brushAlpha).toCssRgba()
+            }
+        }
+
+        if (blendMode != BlendMode.SrcOver) {
+            val cssBlend = textBlendModeToCss(blendMode)
+            if (cssBlend != null) {
+                span.style.setProperty("mix-blend-mode", cssBlend)
+            } else {
+                span.style.removeProperty("mix-blend-mode")
+                DomDevDiagnostics.warnUnsupportedOnce(
+                    apiKey = "DomParagraph.BlendMode.${blendMode}",
+                    message = "Text BlendMode.$blendMode is not natively supported by Luta's DOM text backend; rendering with SrcOver."
+                )
+            }
+        } else {
+            span.style.removeProperty("mix-blend-mode")
         }
 
         val deco = textDecoration ?: style.textDecoration
@@ -976,67 +1074,227 @@ class DomParagraph(
             span.style.setProperty("text-shadow", "none")
         }
 
-        if (!hasPlaceholders) {
-            if (span.textContent != text) {
+        if (!hasPlaceholders && !hasSpanStyles) {
+            if (span.firstElementChild != null || span.textContent != text) {
                 span.textContent = text
             }
         } else {
-            span.innerHTML = ""
-            var cursor = 0
-            for ((phIdx, range) in sortedPlaceholders) {
-                if (range.start < cursor) continue
-                val phRect = computedPlaceholderRects.getOrNull(phIdx) ?: break
-                if (range.start > cursor) {
-                    val plain = text.substring(cursor, range.start).replace("\uFFFC", "")
-                    if (plain.isNotEmpty()) {
-                        span.appendChild(document.createTextNode(plain))
-                    }
-                }
-                val spacer = document.createElement("span") as HTMLSpanElement
-                spacer.setAttribute("data-luta-placeholder", "true")
-                spacer.style.display = "inline-block"
-                spacer.style.width = "${phRect.width}px"
-                spacer.style.height = "${phRect.height}px"
-                spacer.style.visibility = "hidden"
-                spacer.style.setProperty(
-                    "vertical-align",
-                    when (range.item.placeholderVerticalAlign) {
-                        PlaceholderVerticalAlign.Top,
-                        PlaceholderVerticalAlign.TextTop -> "top"
-                        PlaceholderVerticalAlign.Bottom,
-                        PlaceholderVerticalAlign.TextBottom -> "bottom"
-                        PlaceholderVerticalAlign.Center,
-                        PlaceholderVerticalAlign.TextCenter -> "middle"
-                        else -> "baseline"
-                    }
-                )
-                span.appendChild(spacer)
-                cursor = range.end
+            renderRichSpans(span, boxWidth)
+        }
+    }
+
+    private fun renderRichSpans(span: HTMLSpanElement, boxWidth: Float) {
+        span.innerHTML = ""
+        val visibleLimit = if (hasPlaceholders) {
+            (layoutLines.lastOrNull()?.end ?: text.length).coerceIn(0, text.length)
+        } else {
+            text.length
+        }
+
+        val boundaries = LinkedHashSet<Int>(4 + resolvedSpanStyles.size * 2 + sortedPlaceholders.size * 2)
+        boundaries.add(0)
+        boundaries.add(visibleLimit)
+        for (i in resolvedSpanStyles.indices) {
+            val r = resolvedSpanStyles[i]
+            val s = r.start.coerceIn(0, visibleLimit)
+            val e = r.end.coerceIn(s, visibleLimit)
+            if (s < e) {
+                boundaries.add(s)
+                boundaries.add(e)
             }
-            val visibleLimit = layoutLines.lastOrNull()?.end ?: text.length
-            if (cursor < visibleLimit) {
-                val tail = text.substring(cursor, visibleLimit).replace("\uFFFC", "")
-                if (tail.isNotEmpty()) {
-                    span.appendChild(document.createTextNode(tail))
+        }
+        for (i in sortedPlaceholders.indices) {
+            val r = sortedPlaceholders[i].value
+            val s = r.start.coerceIn(0, visibleLimit)
+            val e = r.end.coerceIn(s, visibleLimit)
+            if (s < e) {
+                boundaries.add(s)
+                boundaries.add(e)
+            }
+        }
+        val sortedBounds = boundaries.toIntArray().also { it.sort() }
+        val emittedPlaceholders = HashSet<Int>(sortedPlaceholders.size)
+
+        for (bi in 0 until sortedBounds.size - 1) {
+            val segStart = sortedBounds[bi]
+            val segEnd = sortedBounds[bi + 1]
+            if (segStart >= segEnd) continue
+
+            var coveringPlaceholder: IndexedValue<AnnotatedString.Range<Placeholder>>? = null
+            if (hasPlaceholders) {
+                for (pi in sortedPlaceholders.indices) {
+                    val ph = sortedPlaceholders[pi]
+                    if (segStart >= ph.value.start && segEnd <= ph.value.end) {
+                        coveringPlaceholder = ph
+                        break
+                    }
                 }
+            }
+            if (coveringPlaceholder != null) {
+                if (emittedPlaceholders.add(coveringPlaceholder.index)) {
+                    val phRect = computedPlaceholderRects.getOrNull(coveringPlaceholder.index)
+                    if (phRect != null) {
+                        val spacer = document.createElement("span") as HTMLSpanElement
+                        spacer.setAttribute("data-luta-placeholder", "true")
+                        spacer.style.display = "inline-block"
+                        spacer.style.width = "${phRect.width}px"
+                        spacer.style.height = "${phRect.height}px"
+                        spacer.style.visibility = "hidden"
+                        spacer.style.setProperty(
+                            "vertical-align",
+                            when (coveringPlaceholder.value.item.placeholderVerticalAlign) {
+                                PlaceholderVerticalAlign.Top,
+                                PlaceholderVerticalAlign.TextTop -> "top"
+                                PlaceholderVerticalAlign.Bottom,
+                                PlaceholderVerticalAlign.TextBottom -> "bottom"
+                                PlaceholderVerticalAlign.Center,
+                                PlaceholderVerticalAlign.TextCenter -> "middle"
+                                else -> "baseline"
+                            }
+                        )
+                        span.appendChild(spacer)
+                    }
+                }
+                continue
+            }
+
+            val rawSlice = text.substring(segStart, segEnd)
+            val slice = if (hasPlaceholders) rawSlice.replace("\uFFFC", "") else rawSlice
+            if (slice.isEmpty()) continue
+
+            var merged: SpanStyle? = null
+            for (si in resolvedSpanStyles.indices) {
+                val r = resolvedSpanStyles[si]
+                if (r.start <= segStart && r.end >= segEnd) {
+                    merged = if (merged == null) r.item else merged.merge(r.item)
+                }
+            }
+            if (merged == null) {
+                span.appendChild(document.createTextNode(slice))
+            } else {
+                val childSpan = document.createElement("span") as HTMLSpanElement
+                childSpan.setAttribute("data-luta-span", "true")
+                applySpanStyleToElement(childSpan, merged, boxWidth)
+                childSpan.textContent = slice
+                span.appendChild(childSpan)
             }
         }
     }
 
-    override fun paint(
-        canvas: Canvas,
-        brush: Brush,
-        alpha: Float,
-        shadow: Shadow?,
-        textDecoration: TextDecoration?,
-        drawStyle: DrawStyle?,
-        blendMode: BlendMode
-    ) {
-        val solidColor = (brush as? SolidColor)?.value?.let { c ->
-            if (alpha < 1f) c.copy(alpha = c.alpha * alpha) else c
-        } ?: Color.Black.copy(alpha = alpha)
-        paint(canvas, solidColor, shadow, textDecoration, drawStyle, blendMode)
+    private fun applySpanStyleToElement(el: HTMLSpanElement, ss: SpanStyle, boxWidth: Float) {
+        val spanBrush = ss.brush
+        if (spanBrush is ShaderBrush) {
+            val cssGrad = resolveBrushCssGradient(spanBrush, boxWidth, height)
+            if (cssGrad != null) {
+                el.style.setProperty("background-image", cssGrad)
+                el.style.setProperty("background-clip", "text")
+                el.style.setProperty("-webkit-background-clip", "text")
+                el.style.setProperty("-webkit-text-fill-color", "transparent")
+                el.style.color = "transparent"
+                if (ss.alpha < 1f) el.style.opacity = ss.alpha.toString()
+            }
+        } else if (spanBrush is SolidColor && spanBrush.value.isSpecified) {
+            val c = if (ss.alpha < 1f) spanBrush.value.copy(alpha = spanBrush.value.alpha * ss.alpha) else spanBrush.value
+            el.style.color = c.toCssRgba()
+            el.style.setProperty("-webkit-text-fill-color", c.toCssRgba())
+        } else if (ss.color.isSpecified) {
+            el.style.color = ss.color.toCssRgba()
+            el.style.setProperty("-webkit-text-fill-color", ss.color.toCssRgba())
+        }
+
+        if (ss.fontSize.isSpecified) {
+            val px = resolveTextUnitPx(ss.fontSize, fontSizePx, density)
+            if (px > 0f) el.style.fontSize = "${px}px"
+        }
+        if (ss.fontWeight != null) {
+            el.style.fontWeight = DomTextMeasurer.cssFontWeight(ss.fontWeight)
+        }
+        if (ss.fontStyle != null) {
+            el.style.fontStyle = DomTextMeasurer.cssFontStyle(ss.fontStyle)
+        }
+        if (ss.fontFamily != null) {
+            el.style.fontFamily = DomTextMeasurer.cssFontFamily(
+                ss.fontFamily,
+                ss.fontWeight ?: style.fontWeight,
+                ss.fontStyle ?: style.fontStyle,
+            )
+        }
+        if (ss.letterSpacing.isSpecified) {
+            val ls = ss.letterSpacing
+            el.style.letterSpacing = when {
+                ls.isEm -> "${ls.value}em"
+                ls.isSp -> "${with(density) { ls.toPx() }}px"
+                else -> "${ls.value}px"
+            }
+        }
+        if (ss.background.isSpecified && ss.background.alpha > 0f) {
+            el.style.backgroundColor = ss.background.toCssRgba()
+        }
+        ss.textDecoration?.let { td ->
+            val css = buildList {
+                if (td.contains(TextDecoration.Underline)) add("underline")
+                if (td.contains(TextDecoration.LineThrough)) add("line-through")
+            }.joinToString(" ").ifEmpty { "none" }
+            el.style.setProperty("text-decoration", css)
+        }
+        ss.shadow?.let { sh ->
+            if (sh != Shadow.None && (sh.blurRadius > 0f || sh.offset != Offset.Zero)) {
+                el.style.setProperty(
+                    "text-shadow",
+                    "${sh.offset.x}px ${sh.offset.y}px ${sh.blurRadius}px ${sh.color.toCssRgba()}"
+                )
+            }
+        }
+        ss.baselineShift?.let { bs ->
+            if (bs.multiplier != 0f) {
+                el.style.position = "relative"
+                el.style.top = "${-bs.multiplier * fontSizePx}px"
+            }
+        }
     }
+}
+
+private fun textBlendModeToCss(blendMode: BlendMode): String? = when (blendMode) {
+    BlendMode.Multiply -> "multiply"
+    BlendMode.Screen -> "screen"
+    BlendMode.Overlay -> "overlay"
+    BlendMode.Darken -> "darken"
+    BlendMode.Lighten -> "lighten"
+    BlendMode.ColorDodge -> "color-dodge"
+    BlendMode.ColorBurn -> "color-burn"
+    BlendMode.Hardlight -> "hard-light"
+    BlendMode.Softlight -> "soft-light"
+    BlendMode.Difference -> "difference"
+    BlendMode.Exclusion -> "exclusion"
+    BlendMode.Hue -> "hue"
+    BlendMode.Saturation -> "saturation"
+    BlendMode.Color -> "color"
+    BlendMode.Luminosity -> "luminosity"
+    else -> null
+}
+
+private fun extractSpanStyles(
+    annotations: List<AnnotatedString.Range<out AnnotatedString.Annotation>>,
+    textLength: Int,
+): List<AnnotatedString.Range<SpanStyle>> {
+    if (annotations.isEmpty() || textLength <= 0) return emptyList()
+    var result: MutableList<AnnotatedString.Range<SpanStyle>>? = null
+    for (i in annotations.indices) {
+        val range = annotations[i]
+        val start = range.start.coerceIn(0, textLength)
+        val end = range.end.coerceIn(start, textLength)
+        if (start >= end) continue
+        val ss: SpanStyle? = when (val item = range.item) {
+            is SpanStyle -> item
+            is LinkAnnotation -> item.styles?.style
+            else -> null
+        }
+        if (ss != null) {
+            if (result == null) result = ArrayList(annotations.size)
+            result.add(AnnotatedString.Range(ss, start, end))
+        }
+    }
+    return result ?: emptyList()
 }
 
 private fun trimTrailingWhitespaceOffset(text: String, start: Int, end: Int): Int {
@@ -1050,14 +1308,75 @@ private fun trimTrailingWhitespaceOffset(text: String, start: Int, end: Int): In
 private fun computeIntrinsicWidths(
     text: String,
     style: TextStyle,
+    spanStyles: List<AnnotatedString.Range<SpanStyle>>,
     placeholders: List<AnnotatedString.Range<Placeholder>>,
     density: Density,
 ): Pair<Float, Float> {
-    if (placeholders.isEmpty()) {
+    val hasMetricAffectingSpans = spanStyles.any {
+        val s = it.item
+        s.fontSize.isSpecified || s.fontWeight != null || s.fontStyle != null ||
+            s.fontFamily != null || s.letterSpacing.isSpecified
+    }
+    if (placeholders.isEmpty() && !hasMetricAffectingSpans) {
         val singleW = DomTextMeasurer.measureSingleLineWidth(text, style)
         val longestWord = text.split(' ', '\n').maxByOrNull { it.length } ?: text
         val minW = if (longestWord == text) singleW else DomTextMeasurer.measureSingleLineWidth(longestWord, style)
         return singleW to minW
+    }
+    if (placeholders.isEmpty() && hasMetricAffectingSpans) {
+        val bounds = LinkedHashSet<Int>(2 + spanStyles.size * 2)
+        bounds.add(0)
+        bounds.add(text.length)
+        for (i in spanStyles.indices) {
+            bounds.add(spanStyles[i].start.coerceIn(0, text.length))
+            bounds.add(spanStyles[i].end.coerceIn(0, text.length))
+        }
+        val sortedBounds = bounds.toIntArray().also { it.sort() }
+        var totalMaxW = 0f
+        var lineW = 0f
+        var maxWordW = 0f
+        var wordW = 0f
+        for (bi in 0 until sortedBounds.size - 1) {
+            val s = sortedBounds[bi]
+            val e = sortedBounds[bi + 1]
+            if (s >= e) continue
+            var mergedStyle = style
+            for (si in spanStyles.indices) {
+                val r = spanStyles[si]
+                if (r.start <= s && r.end >= e) {
+                    mergedStyle = mergedStyle.merge(r.item)
+                }
+            }
+            val slice = text.substring(s, e)
+            var idx = 0
+            while (idx < slice.length) {
+                val ch = slice[idx]
+                if (ch == '\n') {
+                    if (lineW > totalMaxW) totalMaxW = lineW
+                    if (wordW > maxWordW) maxWordW = wordW
+                    lineW = 0f
+                    wordW = 0f
+                    idx++
+                } else if (ch == ' ' || ch == '\t') {
+                    var j = idx + 1
+                    while (j < slice.length && (slice[j] == ' ' || slice[j] == '\t')) j++
+                    lineW += DomTextMeasurer.measureSingleLineWidth(slice.substring(idx, j), mergedStyle)
+                    if (wordW > maxWordW) maxWordW = wordW
+                    wordW = 0f
+                    idx = j
+                } else {
+                    var j = idx + 1
+                    while (j < slice.length && slice[j] != '\n' && slice[j] != ' ' && slice[j] != '\t') j++
+                    val ww = DomTextMeasurer.measureSingleLineWidth(slice.substring(idx, j), mergedStyle)
+                    lineW += ww
+                    wordW += ww
+                    idx = j
+                }
+            }
+        }
+        if (lineW > totalMaxW) totalMaxW = lineW
+        if (wordW > maxWordW) maxWordW = wordW
+        return totalMaxW to maxWordW
     }
     val fontSizePx = DomTextMeasurer.resolvedFontSizePx(style)
     val sorted = placeholders
@@ -1115,10 +1434,13 @@ class DomParagraphIntrinsics(
     val text: String,
     val style: TextStyle,
     val density: Density,
+    val annotations: List<AnnotatedString.Range<out AnnotatedString.Annotation>> = emptyList(),
     val placeholders: List<AnnotatedString.Range<Placeholder>> = emptyList(),
 ) : ParagraphIntrinsics {
-    private val widths = computeIntrinsicWidths(text, style, placeholders, density)
+    private val resolvedFontGeneration = DomFontRegistry.fontLoadGeneration
+    private val widths = computeIntrinsicWidths(text, style, extractSpanStyles(annotations, text.length), placeholders, density)
     override val maxIntrinsicWidth: Float = widths.first
     override val minIntrinsicWidth: Float = widths.second
-    override val hasStaleResolvedFonts: Boolean get() = false
+    override val hasStaleResolvedFonts: Boolean
+        get() = DomFontRegistry.fontLoadGeneration != resolvedFontGeneration
 }

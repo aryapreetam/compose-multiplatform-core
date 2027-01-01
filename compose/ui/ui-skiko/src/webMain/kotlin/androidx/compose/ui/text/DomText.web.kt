@@ -46,6 +46,7 @@ internal object DomText : PlatformText {
     ): PlatformParagraph = DomParagraph(
         text = text,
         style = style,
+        annotations = annotations,
         maxLines = maxLines,
         constraints = constraints,
         overflow = overflow,
@@ -63,6 +64,7 @@ internal object DomText : PlatformText {
         return DomParagraph(
             text = domIntrinsics.text,
             style = domIntrinsics.style,
+            annotations = domIntrinsics.annotations,
             maxLines = maxLines,
             constraints = constraints,
             overflow = overflow,
@@ -83,6 +85,7 @@ internal object DomText : PlatformText {
         text = text,
         style = style,
         density = density,
+        annotations = annotations,
         placeholders = placeholders,
     )
 

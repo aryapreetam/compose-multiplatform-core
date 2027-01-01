@@ -72,16 +72,27 @@ private fun remountViewportFresh(
         el.setAttribute("data-luta-viewport", "true")
         if (isBodyMount) {
             el.style.position = "fixed"
-            el.style.left = "0px"
             el.style.top = "0px"
-            el.style.width = "100vw"
-            el.style.height = "100vh"
+            el.style.right = "0px"
+            el.style.bottom = "0px"
+            el.style.left = "0px"
+            el.style.setProperty("overscroll-behavior", "none")
+            el.style.setProperty("touch-action", "none")
         } else {
             el.style.position = "relative"
             el.style.width = "100%"
             el.style.height = "100%"
+            if (isFullViewportNonScrollableHost(viewportContainer)) {
+                el.style.setProperty("overscroll-behavior", "none")
+                el.style.setProperty("touch-action", "none")
+            } else {
+                // Embedded inside a scrollable HTML page: allow vertical handoff when Compose doesn't consume.
+                el.style.setProperty("touch-action", "pan-y")
+            }
         }
         el.style.setProperty("overflow", "clip")
+        el.style.setProperty("-webkit-tap-highlight-color", "transparent")
+        el.style.setProperty("-webkit-touch-callout", "none")
         viewportContainer.appendChild(el)
     }
 
@@ -89,6 +100,7 @@ private fun remountViewportFresh(
         rootContainer = hostViewport,
         initialSavedState = restoredState,
         configuration = configuration,
+        isBodyMount = isBodyMount,
     )
     activeContainerOwners[viewportContainer] = ActiveViewportEntry(owner, hostViewport)
     owner.setContent(content)
@@ -132,3 +144,19 @@ internal fun onDomReady(block: () -> Unit) {
         block()
     }
 }
+
+@Suppress("OPT_IN_USAGE")
+private fun isFullViewportNonScrollableHost(container: Element): Boolean = kotlin.js.js(
+    """(function() {
+        try {
+            var docEl = document.documentElement;
+            if (!docEl) return true;
+            var docScrollable = docEl.scrollHeight > window.innerHeight + 2;
+            if (docScrollable) return false;
+            var r = container.getBoundingClientRect();
+            return r.width >= window.innerWidth - 4 && r.height >= window.innerHeight - 4;
+        } catch (_) {
+            return true;
+        }
+    })()"""
+)

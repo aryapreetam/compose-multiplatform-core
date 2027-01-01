@@ -15,7 +15,11 @@
  */
 
 @file:Suppress("DEPRECATION")
-@file:OptIn(androidx.compose.ui.text.ExperimentalTextApi::class, androidx.compose.ui.InternalComposeUiApi::class)
+@file:OptIn(
+    androidx.compose.ui.text.ExperimentalTextApi::class,
+    androidx.compose.ui.InternalComposeUiApi::class,
+    kotlin.js.ExperimentalWasmJsInterop::class,
+)
 
 package androidx.compose.ui.text.font
 
@@ -42,10 +46,32 @@ object DomFontRegistry {
     private val inFlightCallbacks = mutableMapOf<String, MutableList<() -> Unit>>()
     private val identityToCssFamily = mutableMapOf<String, String>()
     private val onFontLoadedListeners = mutableListOf<() -> Unit>()
+    private var documentFontsListenerInstalled = false
+
+    var fontLoadGeneration: Int = 0
+        private set
 
     fun addOnFontLoadedListener(listener: () -> Unit): () -> Unit {
+        ensureDocumentFontsListener()
         onFontLoadedListeners.add(listener)
         return { onFontLoadedListeners.remove(listener) }
+    }
+
+    private fun notifyAllFontLoaded() {
+        fontLoadGeneration++
+        DomTextMeasurer.clearCaches()
+        val listenersSnapshot = onFontLoadedListeners.toList()
+        for (listener in listenersSnapshot) {
+            listener.invoke()
+        }
+    }
+
+    private fun ensureDocumentFontsListener() {
+        if (documentFontsListenerInstalled) return
+        documentFontsListenerInstalled = true
+        installDocumentFontsLoadingDoneListener {
+            notifyAllFontLoaded()
+        }
     }
 
     private fun cssFamilyForIdentity(identity: String): String =
@@ -125,20 +151,20 @@ object DomFontRegistry {
             return family
         }
 
-        val mime = detectFontMime(bytes)
-        val dataUrl = "data:$mime;base64," + encodeBase64(bytes)
+        // Pass binary BufferSource directly to FontFace (strict CSP compliant without `font-src data:`,
+        // avoiding base64 inflation on mobile).
+        val uint8 = createJsUint8Array(bytes.size)
+        for (i in bytes.indices) {
+            setJsUint8(uint8, i, bytes[i].toInt() and 0xFF)
+        }
         val weightCss = font.weight.weight.toString()
         val styleCss = if (font.style == FontStyle.Italic) "italic" else "normal"
 
-        registerBrowserFontFace(family, dataUrl, weightCss, styleCss) {
+        registerBrowserFontFaceBuffer(family, uint8, weightCss, styleCss) {
             settledFaces.add(key)
-            DomTextMeasurer.clearCaches()
             val pending = inFlightCallbacks.remove(key)
             pending?.forEach { it.invoke() }
-            val listenersSnapshot = onFontLoadedListeners.toList()
-            for (listener in listenersSnapshot) {
-                listener.invoke()
-            }
+            notifyAllFontLoaded()
         }
         return family
     }
@@ -206,9 +232,17 @@ object DomFontRegistry {
 }
 
 @Suppress("OPT_IN_USAGE")
-private fun registerBrowserFontFace(
+private fun createJsUint8Array(length: Int): kotlin.js.JsAny =
+    js("new Uint8Array(length)")
+
+@Suppress("OPT_IN_USAGE")
+private fun setJsUint8(arr: kotlin.js.JsAny, index: Int, value: Int): Unit =
+    js("(arr[index] = value)")
+
+@Suppress("OPT_IN_USAGE")
+private fun registerBrowserFontFaceBuffer(
     family: String,
-    dataUrl: String,
+    buffer: kotlin.js.JsAny,
     weight: String,
     style: String,
     onSettled: () -> Unit,
@@ -219,12 +253,23 @@ private fun registerBrowserFontFace(
             return;
         }
         try {
-            var face = new FontFace(family, 'url(' + dataUrl + ')', { weight: weight, style: style });
+            var face = new FontFace(family, buffer, { weight: weight, style: style });
             document.fonts.add(face);
             face.load().then(function() { onSettled(); }, function() { onSettled(); });
         } catch (e) {
             onSettled();
         }
+    })()"""
+)
+
+@Suppress("OPT_IN_USAGE")
+private fun installDocumentFontsLoadingDoneListener(onLoaded: () -> Unit): Unit = js(
+    """(function() {
+        try {
+            if (typeof document !== 'undefined' && document.fonts && typeof document.fonts.addEventListener === 'function') {
+                document.fonts.addEventListener('loadingdone', function() { onLoaded(); });
+            }
+        } catch (_) {}
     })()"""
 )
 
